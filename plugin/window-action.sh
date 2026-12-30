@@ -8,7 +8,7 @@ set -euo pipefail
 [[ -e ${XDG_STATE_HOME:-$HOME/.local/state}/super-d/trace ]] && set -x
 
 usage() {
-  echo "Usage: window-action.sh focus ADDRESS [SPECIAL] | tab ADDRESS INDEX COUNT [SPECIAL] | bring ADDRESS SELECTOR | move ADDRESS DESTINATION MONITOR | close ADDRESS | fullscreen ADDRESS set|unset | focus-fullscreen ADDRESS set|unset [SPECIAL] | focus-monitor NAME | launch APP DESTINATION MONITOR follow|silent CLASSES | output-create NAME | output-mode NAME WIDTH HEIGHT SCALE X Y | output-remove NAME | workspace SELECTOR | special NAME" >&2
+  echo "Usage: window-action.sh focus ADDRESS [SPECIAL] | tab ADDRESS INDEX COUNT [SPECIAL] | bring ADDRESS SELECTOR | move ADDRESS DESTINATION MONITOR | close ADDRESS | fullscreen ADDRESS set|unset|maximize | focus-fullscreen ADDRESS set|unset [SPECIAL] | focus-monitor NAME | launch APP DESTINATION MONITOR follow|silent CLASSES | output-create NAME | output-mode NAME WIDTH HEIGHT SCALE X Y | output-remove NAME | workspace SELECTOR | special NAME" >&2
   exit 2
 }
 
@@ -42,7 +42,7 @@ hyprctl_ok() {
 
 special_name() { [[ ${1:-} =~ ^[A-Za-z0-9_.-]+$ ]] || usage; printf '%s' "$1"; }
 app_id() { [[ ${1:-} =~ ^[A-Za-z0-9_.+-]{1,128}$ ]] || usage; printf '%s' "$1"; }
-class_list() { [[ ${1:-} =~ ^[a-z0-9_.+,*-]{0,400}$ ]] || usage; printf '%s' "${1:-}"; }
+class_list() { [[ ${1:-} =~ ^[a-z0-9_.+@,*-]{0,400}$ ]] || usage; printf '%s' "${1:-}"; }
 
 # The overlay hands keyboard focus back when it unmaps; act after that.
 settle() { sleep 0.08; }
@@ -100,14 +100,13 @@ move_window() {
   return 1
 }
 
-class_match='def hit($names): ascii_downcase as $c | any($names[]; if startswith("*") then .[2:] as $part | $c | sub("^[^-]*-"; "") | startswith($part) else . == $c end);'
+class_match='def hit($names): ascii_downcase as $c | any($names[]; if startswith("*-") then .[2:] as $part | $c | sub("^[^-]*-"; "") | sub("-(default|profile_[0-9]+)$"; "") | . == $part else . == $c end);'
 
 launched() {
-  hyprctl clients -j | jq -r --argjson before "$1" --arg classes "$2" --arg old "$3" --arg mode "$4" "$class_match"'
+  hyprctl clients -j | jq -r --argjson before "$1" --arg classes "$2" --arg old "$3" "$class_match"'
     ($classes | split(",")) as $names
     | [.[] | select(.mapped and (.address as $a | $before | index($a) | not))] as $new
-    | ([$new[] | select(.class | hit($names))]
-        + (if $mode != "silent" and ($new | length) == 1 then $new else [] end))[0].address
+    | [$new[] | select(.class | hit($names))][0].address
       // (if $old == "yes" then ([.[] | select(.mapped and (.class | hit($names)))]
            | sort_by(.focusHistoryID))[0].address else null end)
       // empty'
@@ -132,10 +131,10 @@ launch_app() {
   deadline=$((EPOCHSECONDS + limit))
   while (( EPOCHSECONDS < deadline )); do
     sleep 0.1
-    found=$(launched "$before" "$classes" no "$mode")
+    found=$(launched "$before" "$classes" no)
     [[ -n $found ]] && break
   done
-  [[ -n $found ]] || found=$(launched "$before" "$classes" "$running" "$mode")
+  [[ -n $found ]] || found=$(launched "$before" "$classes" "$running")
   [[ -n $found ]] || { echo "no window appeared" >&2; return 1; }
   if ! landed "$found" "$where" || { [[ $where != special:* ]] && ! workspace_on_monitor "$where" "$monitor"; }; then
     move_window "$found" "$where" "$monitor"
@@ -216,8 +215,12 @@ case ${1:-} in
     ;;
   fullscreen)
     target=$(address "${2:-}")
-    [[ ${3:-} == set || ${3:-} == unset ]] || usage
-    dispatch "hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"$3\", window = \"address:$target\" })"
+    case ${3:-} in
+      set|unset) mode=fullscreen action=$3 ;;
+      maximize) mode=maximized action=set ;;
+      *) usage ;;
+    esac
+    dispatch "hl.dsp.window.fullscreen({ mode = \"$mode\", action = \"$action\", window = \"address:$target\" })"
     ;;
   focus-fullscreen)
     target=$(address "${2:-}")

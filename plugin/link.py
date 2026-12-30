@@ -55,6 +55,7 @@ STREAM_WAIT = 20.0
 PLACE_ATTEMPTS = 8
 PLACE_SETTLE = 0.3
 OUTPUT_WAIT = 4.0
+RETURN_FIELDS = ('output', 'workspace', 'target', 'monitor', 'focused', 'fullscreen')
 STREAM_OUTPUT = re.compile(r'^SD-[0-9]{1,2}$')
 TOKEN = re.compile(r'^[0-9a-f]{32}$')
 MIN_SIZE = (320, 240)
@@ -245,7 +246,8 @@ def plan_action(state, message):
             raise ValueError('unknown monitor')
         if action not in ('enable', 'disable'):
             raise ValueError('unknown action')
-        if action == 'disable' and not output.get('disabled') and len(monitors) <= 1:
+        visible = [m for m in monitors if m.get('name') and not STREAM_OUTPUT.match(m['name'])]
+        if action == 'disable' and not output.get('disabled') and len(visible) <= 1:
             raise ValueError('last monitor')
         return ['monitor', name, action]
     if op == 'monitor-workspace':
@@ -322,16 +324,18 @@ def stream_origin(state, address, streams=None):
         raise ValueError('unknown window')
     monitors = state.get('monitors') or []
     home = next((m for m in monitors if m.get('id') == client.get('monitor')), None)
+    target = where(client.get('workspace'))
+    if not DESTINATION.match(target):
+        raise ValueError('invalid workspace')
     if home is not None and STREAM_OUTPUT.match(str(home.get('name') or '')):
         parent = next((a for a, st in (streams or {}).items()
                        if st.get('output') == home.get('name') and a != address and not st.get('closing')), None)
         if parent is None:
             raise ValueError('already shown')
         origin = streams[parent]
-        return {'target': origin['target'], 'monitor': origin['monitor'], 'focused': origin['focused'], 'parent': parent}
-    target = where(client.get('workspace'))
-    if not DESTINATION.match(target):
-        raise ValueError('invalid workspace')
+        if target == (origin.get('workspace') or where(home.get('activeWorkspace'))):
+            return {'target': origin['target'], 'monitor': origin['monitor'], 'focused': origin['focused'], 'parent': parent}
+        home = None
     return {
         'target': target,
         'monitor': home.get('name') if home is not None else None,
@@ -341,17 +345,18 @@ def stream_origin(state, address, streams=None):
 
 
 def followers(state, shown):
-    """Windows that opened on the stream screen of a window shown here, each with that window."""
+    """Windows sharing a stream workspace with a window shown here."""
     if not isinstance(state, dict):
         return []
     screens = {m.get('id') for m in state.get('monitors') or [] if STREAM_OUTPUT.match(str(m.get('name') or ''))}
     owners = {}
     for address in shown:
         client = client_of(state, address)
-        if client is not None and client.get('monitor') in screens:
-            owners[client.get('monitor')] = address
-    return [(c['address'], owners[c.get('monitor')]) for c in state.get('clients') or []
-            if c.get('monitor') in owners and isinstance(c.get('address'), str) and ADDRESS.match(c['address'])
+        if client and client.get('monitor') in screens and DESTINATION.fullmatch(where(client.get('workspace'))):
+            owners[(client['monitor'], where(client['workspace']))] = address
+    return [(c['address'], owner) for c in state.get('clients') or []
+            if (owner := owners.get((c.get('monitor'), where(c.get('workspace')))))
+            and isinstance(c.get('address'), str) and ADDRESS.match(c['address'])
             and c['address'] not in shown]
 
 
@@ -362,29 +367,14 @@ def home_monitor(monitors, preferred):
     return next((n for n in list(preferred) + [focused] + real if n in real), None)
 
 
-def leftover_actions(journal, clients, monitors):
-    active = [m for m in monitors or [] if not m.get('disabled')]
-    ours = {m.get('id'): m.get('name') for m in monitors or [] if STREAM_OUTPUT.match(str(m.get('name') or ''))}
-    real = [m for m in active if m.get('id') not in ours]
-    focused = next((m for m in real if m.get('focused')), real[0] if real else None)
-    names = {m.get('name') for m in real}
-    actions = []
-    for client in clients or []:
-        address = client.get('address')
-        if client.get('monitor') not in ours or not isinstance(address, str) or not ADDRESS.match(address):
-            continue
-        entry = (journal or {}).get(address) or {}
-        target = entry.get('target') if isinstance(entry.get('target'), str) and DESTINATION.match(entry['target']) else None
-        home = entry.get('monitor') if entry.get('monitor') in names else (focused or {}).get('name')
-        if target is None and focused is not None:
-            target = where(focused.get('activeWorkspace'))
-        actions.append(['fullscreen', address, 'unset'])
-        if target and home and DESTINATION.match(target):
-            actions.append(['move', address, target, home])
-    actions += [['output-remove', name] for name in sorted(n for n in ours.values() if n)]
-    if actions and focused is not None:
-        actions.append(['focus-monitor', focused.get('name')])
-    return actions
+def restore_mode(address, mode):
+    return ['fullscreen', address, 'maximize' if mode == 1 else 'set']
+
+
+def at_destination(client, monitors, target, home):
+    if where(client.get('workspace')) != target:
+        return False
+    return target.startswith('special:') or any(m['id'] == client.get('monitor') and m['name'] == home for m in monitors)
 
 
 def valid_scale(value):
@@ -625,6 +615,12 @@ class Local:
             media = asyncio.create_task(self.watch_media())
             try:
                 while line := await reader.readline():
+                    if line.startswith(b'activewindowv2>>'):
+                        address = line.split(b'>>', 1)[1].strip().decode(errors='replace').removeprefix('0x')
+                        for stream in self.hub.streams.values():
+                            focus = stream.get('focus')
+                            if focus and focus.get('ok') and address != stream['address'][2:]:
+                                focus['ok'] = False
                     if EVENTS.match(line.split(b'>>', 1)[0].decode(errors='replace')):
                         self.events += 1
                         self.dirty.set()
@@ -990,6 +986,9 @@ class Hub:
         self.served = 0
         self.refused = 0
         self.streams = {}
+        self.journal_ready = False
+        self.saved_returns = None
+        self.pending_returns = {}
         self.viewers = set()
         self.shown = {}
         self.followed = set()
@@ -1105,53 +1104,165 @@ class Hub:
         return os.path.join(self.state_dir, 'streams.json')
 
     def save_journal(self):
-        entries = {a: {'output': st['output'], 'target': st['target'], 'monitor': st['monitor'], 'focused': st['focused']}
-                   for a, st in self.streams.items() if not st.get('closing')}
-        try:
-            os.makedirs(self.state_dir, exist_ok=True)
-            temp = self.journal_path() + '.tmp'
-            with open(temp, 'w') as f:
-                json.dump(entries, f)
-            os.replace(temp, self.journal_path())
-        except OSError as reason:
-            log('stream journal: %r' % reason)
+        if not self.journal_ready:
+            return False
+        entries = self.pending_returns | {a: pick(st, RETURN_FIELDS) for a, st in self.streams.items() if 'fullscreen' in st}
+        if entries == self.saved_returns:
+            return True
+        for attempt in range(2):
+            try:
+                os.makedirs(self.state_dir, exist_ok=True)
+                temp = self.journal_path() + '.tmp'
+                with open(temp, 'w') as f:
+                    json.dump(entries, f)
+                os.replace(temp, self.journal_path())
+                self.saved_returns = entries
+                return True
+            except OSError as reason:
+                log('stream journal: %r' % reason)
+        return False
 
-    async def recover(self):
+    async def recover(self, attempts=1):
+        async with self.action_lock:
+            if self.streams or self.journal_ready:
+                return
+            for attempt in range(attempts):
+                self.local.dir = await asyncio.to_thread(hypr_dir)
+                if self.local.dir:
+                    break
+                await asyncio.sleep(1)
+            else:
+                return
+            await self.return_windows()
+
+    def read_journal(self):
         try:
             with open(self.journal_path()) as f:
                 journal = json.load(f)
-        except (OSError, ValueError):
-            journal = {}
-        for attempt in range(30):
-            self.local.dir = await asyncio.to_thread(hypr_dir)
-            if self.local.dir:
-                break
-            await asyncio.sleep(1)
-        else:
-            return
+            if not isinstance(journal, dict) or not all(isinstance(v, dict) for v in journal.values()):
+                raise ValueError('invalid stream journal')
+            return journal
+        except FileNotFoundError:
+            return {}
+
+    async def stream_state(self):
+        monitors = await self.local.request('j/monitors all')
+        clients = await self.local.request('j/clients')
+        if (not isinstance(monitors, list) or not monitors or not isinstance(clients, list)
+                or any(not isinstance(m, dict) or not isinstance(m.get('name'), str) or 'id' not in m for m in monitors)
+                or any(not isinstance(c, dict) or not isinstance(c.get('address'), str) for c in clients)):
+            raise ValueError('invalid stream state')
+        return monitors, {c['address']: c for c in clients if ADDRESS.fullmatch(c['address'])}
+
+    async def return_window(self, address, entry, monitors, client):
+        home = home_monitor(monitors, (entry.get('monitor'), entry.get('focused')))
+        if home is None:
+            return False
+        target = entry.get('target')
+        if not isinstance(target, str) or not DESTINATION.fullmatch(target):
+            monitor = next(m for m in monitors if m['name'] == home)
+            target = where(monitor.get('activeWorkspace'))
+        mode = entry.get('fullscreen', 0)
+        if not DESTINATION.fullmatch(target) or mode not in (0, 1, 2, 3):
+            return False
+        placed = at_destination(client, monitors, target, home)
+        if placed and client.get('fullscreen') == mode:
+            return True
+        for attempt in range(2):
+            try:
+                if not placed or client.get('fullscreen'):
+                    await self.must(['fullscreen', address, 'unset'])
+                if not placed:
+                    await self.must(['move', address, target, home])
+                if mode:
+                    await self.must(restore_mode(address, mode))
+            except ValueError as reason:
+                log('return %s: %s' % (address, reason))
+            monitors, clients = await self.stream_state()
+            client = clients.get(address)
+            if client is None:
+                return True
+            placed = at_destination(client, monitors, target, home)
+            if placed and client.get('fullscreen') == mode:
+                return True
+        log('unverified return %s to %s on %s' % (address, target, home))
+        return False
+
+    async def return_windows(self, stream=None):
         try:
-            monitors = await self.local.request('j/monitors all')
-            clients = await self.local.request('j/clients')
+            if stream is None:
+                self.pending_returns = self.read_journal()
+                self.saved_returns = self.pending_returns.copy()
+            monitors, clients = await self.stream_state()
+            self.journal_ready = True
+            active = {s['output'] for s in self.streams.values()}
+            outputs = {m['id']: m['name'] for m in monitors
+                       if STREAM_OUTPUT.fullmatch(m['name']) and m['name'] not in active}
+            pending = self.pending_returns
+            if stream and stream.get('released') and stream['address'] in clients:
+                address = stream['address']
+                client = clients[address]
+                monitor = next((m['name'] for m in monitors if m['id'] == client.get('monitor')), None)
+                pending[address] = dict(pending[address], target=where(client.get('workspace')), monitor=monitor)
+            for address, client in clients.items():
+                output = outputs.get(client.get('monitor'))
+                if output and address not in self.streams and address not in pending:
+                    entry = next((e for e in pending.values() if e.get('output') == output), {})
+                    screen = next(m for m in monitors if m['name'] == output)
+                    workspace = entry.get('workspace') or where(screen.get('activeWorkspace'))
+                    if where(client.get('workspace')) != workspace or not DESTINATION.fullmatch(workspace):
+                        continue
+                    pending[address] = dict(pick(entry, ('target', 'monitor', 'focused')), output=output)
+            saved = self.save_journal()
+            if not pending and not outputs:
+                self.journal_ready = saved
+                return
+            if not home_monitor(monitors, ()):
+                for name in sorted(outputs.values()):
+                    await self.must(['output-remove', name])
+                outputs.clear()
+                if any(m['name'] in active for m in monitors):
+                    self.journal_ready = saved
+                    return
+                deadline = time.monotonic() + OUTPUT_WAIT
+                while not home_monitor(await self.local.request('j/monitors all'), ()):
+                    if time.monotonic() >= deadline:
+                        raise ValueError('no return monitor')
+                    await asyncio.sleep(0.1)
+                monitors, clients = await self.stream_state()
+            focus = home_monitor(monitors, ((stream or {}).get('focused'),))
+            for address, entry in list(pending.items()):
+                if address not in clients or await self.return_window(address, entry, monitors, clients[address]):
+                    del pending[address]
+            for name in sorted(outputs.values()):
+                await self.must(['output-remove', name])
+            if focus:
+                await self.run_action(['focus-monitor', focus])
+            self.journal_ready = self.save_journal() and not pending
         except (OSError, ValueError, TimeoutError) as reason:
-            log('recover: %r' % reason)
-            return
-        actions = leftover_actions(journal if isinstance(journal, dict) else {}, clients, monitors)
-        async with self.action_lock:
-            for argv in actions:
-                ok, error = await self.run_action(argv)
-                log('recovered %s: %s' % (' '.join(argv), 'ok' if ok else error))
-        self.save_journal()
+            log('return windows: %r' % reason)
+            self.journal_ready = False
 
     async def serve_stream(self, sub, message):
         ok, error, stream = False, '', None
         try:
             if not self.control:
                 raise ValueError('control off')
-            stream = stream_request(self.local.state, message, self.streams)
-            stream.update(output=free_output(self.local.state, self.streams), output_id=None, workspace=None,
-                          released=False, moved=False, settled=False, closing=False, sender=None, viewer=sub.host, viewer_ip=sub.ip, stats={})
-            self.streams[stream['address']] = stream
-            self.save_journal()
+            retry = not self.journal_ready and not self.streams
+            if retry:
+                await self.recover()
+            async with self.action_lock:
+                if not self.journal_ready or message.get('address') in self.pending_returns:
+                    raise ValueError('stream setup failed')
+                state = self.local.state
+                if retry:
+                    monitors, clients = await self.stream_state()
+                    state = {'monitors': monitors, 'clients': list(clients.values())}
+                stream = stream_request(state, message, self.streams)
+                stream.update(output=free_output(state, self.streams), output_id=None, workspace=None,
+                              released=False, moved=False, settled=False, closing=False, sender=None,
+                              viewer=sub.host, viewer_ip=sub.ip, stats={})
+                self.streams[stream['address']] = stream
             await self.prepare(stream, sub.ip)
             ok = True
         except ValueError as reason:
@@ -1172,6 +1283,16 @@ class Hub:
         x, y = output_position(name)
         async with self.action_lock:
             self.require_stream(stream)
+            clients = await self.local.request('j/clients')
+            if not isinstance(clients, list):
+                raise ValueError('stream setup failed')
+            client = next((c for c in clients if isinstance(c, dict) and c.get('address') == address), None)
+            if client is None or client.get('fullscreen') not in (0, 1, 2, 3):
+                raise ValueError('stream setup failed')
+            stream['fullscreen'] = client['fullscreen']
+            if not self.save_journal():
+                raise ValueError('stream setup failed')
+            self.require_stream(stream)
             stream['touched'] = True
             await self.must(['output-create', name])
             await self.find_output(name)
@@ -1181,6 +1302,8 @@ class Hub:
             output = await self.find_output(name, (stream['width'], stream['height']))
             stream['output_id'] = output.get('id')
             stream['workspace'] = where(output.get('activeWorkspace'))
+            if not self.save_journal():
+                raise ValueError('stream setup failed')
             error = ''
             for attempt in range(PLACE_ATTEMPTS):
                 self.require_stream(stream)
@@ -1202,7 +1325,7 @@ class Hub:
         stream['sender'] = await asyncio.create_subprocess_exec(
             binary, 'send', '--address', address, '--host', viewer_ip, '--source', self.identity['ip'] or '',
             '--port', str(stream['port']), '--token', stream['token'], '--output', name,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=sys.stderr)
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=sys.stderr)
         stream['settled'] = True
         try:
             self.require_stream(stream)
@@ -1229,18 +1352,36 @@ class Hub:
             elif event.get('event') == 'configured':
                 stream['encoder'] = event.get('encoder')
             elif event.get('event') == 'focus':
-                asyncio.create_task(self.stream_focus(stream, bool(event.get('on'))))
+                stream['focus'] = event
+                asyncio.create_task(self.stream_focus(stream, event))
+            elif event.get('event') == 'keys':
+                asyncio.create_task(self.confirm_keys(stream, stream.get('focus'), event['id']))
         await proc.wait()
         await self.teardown(stream)
 
-    async def stream_focus(self, stream, on):
-        if stream.get('closing') or not stream.get('settled'):
-            return
+    async def stream_focus(self, stream, event):
         async with self.action_lock:
-            if on:
-                await self.run_action(['focus', stream['address']])
+            if stream.get('focus') is not event or stream.get('closing') or stream.get('revoked'):
+                return
+            if event.get('on'):
+                event['ok'], _ = await self.run_action(['focus', stream['address']])
             elif stream['focused'] and stream['focused'] != stream['output']:
                 await self.run_action(['focus-monitor', stream['focused']])
+
+    async def confirm_keys(self, stream, focus, serial):
+        async with self.action_lock:
+            ok = False
+            try:
+                if focus and focus is stream.get('focus') and focus.get('ok'):
+                    active = await asyncio.wait_for(self.local.request('j/activewindow'), 0.25)
+                    self.require_stream(stream)
+                    ok = (focus is stream.get('focus') and focus['ok'] and isinstance(active, dict)
+                          and active.get('address') == stream['address'])
+            except (OSError, ValueError, TimeoutError, TypeError):
+                pass
+            proc = stream['sender']
+            if not stream['closing'] and proc.returncode is None and not proc.stdin.is_closing():
+                proc.stdin.write(serial.to_bytes(4, 'little') + bytes([ok]))
 
     async def teardown(self, stream):
         if stream.get('closing'):
@@ -1253,67 +1394,19 @@ class Hub:
                 await asyncio.wait_for(proc.wait(), 3)
             except TimeoutError:
                 proc.kill()
-        address, name = stream['address'], stream['output']
+        address = stream['address']
         if not stream.get('touched'):
             if self.streams.get(address) is stream:
                 self.streams.pop(address, None)
-            self.save_journal()
             self.ui_changed()
             return
-        try:
-            async with self.action_lock:
-                monitors = await self.local.request('j/monitors all')
-                names = {m.get('name') for m in monitors if not m.get('disabled')}
-                clients = await self.local.request('j/clients')
-                client = next((c for c in clients if c.get('address') == address), None)
-                home = home_monitor(monitors, (stream['monitor'], stream['focused']))
-                pending = []
-                moved = stream.get('moved', True)
-                if client is not None and moved:
-                    await self.run_action(['fullscreen', address, 'unset'])
-                    if not stream['released'] and where(client.get('workspace')) != stream['target']:
-                        pending.append(address)
-                        if home is not None:
-                            await self.restore([address], stream['target'], home)
-                for other in clients:
-                    stray = other.get('address')
-                    if other.get('monitor') != stream['output_id'] or stray == address or stray in self.streams \
-                            or not isinstance(stray, str) or not ADDRESS.match(stray):
-                        continue
-                    await self.run_action(['fullscreen', stray, 'unset'])
-                    pending.append(stray)
-                    if home is not None:
-                        await self.restore([stray], stream['target'], home)
-                if name in {m.get('name') for m in monitors}:
-                    await self.run_action(['output-remove', name])
-                if home is None and pending:
-                    home = await self.wait_home(stream)
-                    if home is not None:
-                        await self.restore(pending, stream['target'], home)
-                focus = stream['focused'] if stream['focused'] in names else home
-                if focus is not None and moved:
-                    await self.run_action(['focus-monitor', focus])
-        except (OSError, ValueError, TimeoutError) as reason:
-            log('teardown %s: %r' % (address, reason))
-        if self.streams.get(address) is stream:
+        async with self.action_lock:
             self.streams.pop(address, None)
-        self.save_journal()
+            if stream.get('moved', True):
+                self.pending_returns[address] = pick(stream, RETURN_FIELDS)
+            await self.return_windows(stream)
         self.local.dirty.set()
         self.ui_changed()
-
-    async def restore(self, addresses, target, home):
-        for address in addresses:
-            ok, error = await self.run_action(['move', address, target, home])
-            log('restored %s to %s on %s: %s' % (address, target, home, 'ok' if ok else error))
-
-    async def wait_home(self, stream):
-        deadline = time.monotonic() + OUTPUT_WAIT
-        while time.monotonic() < deadline:
-            home = home_monitor(await self.local.request('j/monitors all'), (stream['monitor'], stream['focused']))
-            if home is not None:
-                return home
-            await asyncio.sleep(0.1)
-        return None
 
     async def resize_stream(self, sub, message):
         ok, error = False, ''
@@ -1354,7 +1447,11 @@ class Hub:
             if client is None or stream['output'] not in names:
                 asyncio.create_task(self.teardown(stream))
             elif client.get('monitor') != stream['output_id']:
-                stream['released'] = True
+                home = next((m for m in state['monitors'] if m.get('id') == client.get('monitor')), None)
+                target = where(client.get('workspace'))
+                if home and not STREAM_OUTPUT.fullmatch(home['name']) and DESTINATION.fullmatch(target):
+                    stream.update(released=True, target=target, monitor=home['name'])
+                    self.save_journal()
 
     async def local_monitor(self):
         try:
@@ -1763,7 +1860,7 @@ class Hub:
         loop = asyncio.get_running_loop()
         main = asyncio.current_task()
         loop.add_signal_handler(signal.SIGTERM, main.cancel)
-        await self.recover()
+        await self.recover(30)
         tasks = [asyncio.create_task(self.discover()), asyncio.create_task(self.ui()),
                  asyncio.create_task(self.streamer.warm())]
         if self.share:

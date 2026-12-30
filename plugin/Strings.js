@@ -1,5 +1,8 @@
 var catalog = {
   en: {
+    settingsUnavailable: "Settings unavailable. Changes cannot be saved.",
+    saveFailed: "Could not save settings.",
+    unknown: "Unknown",
     moveMonitorHint: "Drag a window onto a monitor name, or Shift + click the name: move to its active workspace",
     smallerSymbol: "−", largerSymbol: "+", smaller: "Smaller interface", larger: "Larger interface",
     enable: "Enable", disable: "Disable", enabled: "Active", disabled: "Disabled",
@@ -108,6 +111,9 @@ var catalog = {
     appName: "Super-D"
   },
   de: {
+    settingsUnavailable: "Einstellungen nicht lesbar. Speichern gesperrt.",
+    saveFailed: "Speichern fehlgeschlagen.",
+    unknown: "Unbekannt",
     moveMonitorHint: "Fenster auf einen Monitornamen ziehen oder Umschalt + Klick: auf dessen aktive Arbeitsfläche verschieben",
     smallerSymbol: "−", largerSymbol: "+", smaller: "Ansicht verkleinern", larger: "Ansicht vergrößern",
     enable: "Aktivieren", disable: "Deaktivieren", enabled: "Aktiv", disabled: "Deaktiviert",

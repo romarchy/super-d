@@ -12,6 +12,8 @@ test:
 	bash -n plugin/window-action.sh
 	python3 -B tests/monitors.py
 	$(MAKE) -s -C plugin/native OUT=$(NATIVE_TEST)
+	cc -O2 -std=gnu11 -ffunction-sections -fdata-sections -Wl,--gc-sections -I$(NATIVE_TEST) -Iplugin/native/src $$(pkg-config --cflags libdrm libavcodec) -o $(NATIVE_TEST)/input-test tests/input_test.c $(NATIVE_TEST)/util.o $(NATIVE_TEST)/*-protocol.o -lwayland-client -lm
+	$(NATIVE_TEST)/input-test
 	cc -O2 -std=gnu11 -Wall -pthread -Iplugin/native/src -Iplugin/native/vendor/nanors -o $(NATIVE_TEST)/fec-test tests/fec_test.c \
 		plugin/native/src/fec.c plugin/native/src/util.c plugin/native/vendor/nanors/rs.c \
 		plugin/native/vendor/nanors/oblas_common.c plugin/native/vendor/nanors/oblas_lite.c -w

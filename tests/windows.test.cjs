@@ -618,3 +618,33 @@ test('the best match is the strongest hit, then the most recent window', () => {
   assert.equal(w.bestMatch(w.filter(records, 'notes')), '0x1');
   assert.equal(w.bestMatch([]), '');
 });
+
+test('stream outputs do not count as backup displays', () => {
+  const monitors = [{name: 'eDP-1'}, {name: 'SD-1'}, {name: 'DP-1', disabled: true}];
+  assert.equal(w.deviceView({monitors}).active, 1);
+});
+
+test('Options counts the same peer displays as the overview', () => {
+  const source = require('node:fs').readFileSync(require.resolve('../plugin/Overlay.qml'), 'utf8');
+  const body = source.split('function peerLines(p) {')[1].split('\n  }')[0];
+  const lines = new Function('Windows', 'tr', 'ago', 'p', body);
+  const state = {monitors: [{name: 'DP-1'}, {name: 'SD-1'}, {name: 'DP-2', disabled: true}]};
+  const rows = lines(w, key => key, () => '', {status: 'connected', state});
+  assert.equal(rows.find(([key]) => key === 'windows')[1], '0 · 1 monitors');
+});
+
+test('Options consumes window actions and closes on Escape or Ctrl+comma', () => {
+  const source = require('node:fs').readFileSync(require.resolve('../plugin/Overlay.qml'), 'utf8');
+  const body = source.split('Keys.onPressed: function(event) {')[1].split('\n        }')[0];
+  const root = {optionsOpen: true};
+  const Qt = {ControlModifier: 1, AltModifier: 2, Key_Escape: 27, Key_Comma: 44, Key_Delete: 127,
+    Key_0: 48, Key_9: 57, Key_Return: 13};
+  const press = new Function('root', 'Qt', 'event', 'Util', body);
+  for (const [key, modifiers] of [[127, 0], [13, 0], [50, 2], [27, 0], [44, 1]]) {
+    root.optionsOpen = true;
+    const event = {key, modifiers};
+    press(root, Qt, event, {editsFilter: () => false});
+    assert.equal(event.accepted, true);
+    assert.equal(root.optionsOpen, key !== 27 && key !== 44);
+  }
+});

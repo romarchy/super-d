@@ -14,7 +14,7 @@ make uninstall   # disables the plugin and keeps its files
 ## Checks
 
 ```bash
-make check   # Node and Python tests, shell syntax, streamer build, FEC test, QML syntax, manifest validation
+make check   # Node and Python tests, shell syntax, streamer build, input and FEC tests, QML syntax, manifest validation
 make live    # opens the installed overlay in the running shell and compares it with hyprctl clients
 make lint    # qmllint, informational only
 ```
@@ -99,3 +99,9 @@ omarchy-shell super-d keypadChoose
 ## Device link protocol
 
 `link.py` runs while the shell runs and "Show other devices" or "Share my windows" is on. It reads Hyprland state through the request socket. After a window event it waits 30 ms for the rest of the burst, takes a snapshot, and sends it only when it changed; it also takes one every 20 seconds. A device that shows others connects to every online Linux device of the same Tailscale user and receives the snapshots of those that share as newline-delimited JSON; devices that do not share refuse, so two devices that both show and share hold one connection in each direction. A ping every 2 seconds measures latency and declares a connection dead after 7 seconds. A device that comes up wakes the others, which connect back at once. Favicons travel once per icon. Group changes count as window events, and each window carries its group members and whether it is in view. Media players travel with their window addresses instead of process ids; the link polls them every 2 seconds. The overlay receives the merged state only while it is open. Actions travel on the same connection: the overlay hands them to the local link, which forwards them, waits for the result, and reports failures.
+
+The sender uses one queue for up to 128 input events. It emits a local `keys` event with a batch ID for pending keys and modifiers. Pointer movement, buttons and scrolling wait behind earlier keys. Consecutive queued motions keep the latest position. When the queue fills, the sender pauses reading until space opens. A release for a delivered key goes straight to Wayland, even during another check. After a successful focus action the link checks the active address for each batch. It writes the ID as four little-endian bytes and a one-byte verdict to the sender’s standard input. Only a matching reply with verdict 1 within two seconds releases that batch. The sender drops the queue on focus loss, refusal or timeout.
+
+Teardown and restart recovery share the same return path. The link saves active streams and pending returns together in `streams.json`. Only windows on the stream workspace inherit its destination. Moving the streamed window to a physical display updates the saved destination immediately. The link reuses unchanged records and retries failed writes once. Teardown continues even if both writes fail. A missing mode means normal. It checks the workspace, monitor for ordinary workspaces, and mode against a fresh compositor snapshot before clearing a return. Closed windows leave the record too. When only stream outputs remain, the last teardown waits for `FALLBACK` and retries all pending returns. With no active streams, the next request retries failed recovery under the action lock.
+
+Capture retries start at 20 ms and double through 320 ms. A sixth consecutive failure ends the stream.

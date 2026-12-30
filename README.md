@@ -31,9 +31,9 @@ Then press `SUPER + D`, type a few letters of a window title, and press `Enter`.
 - **Window groups:** windows that Hyprland stacks as a group stay together under a line on the left. The window you see on screen comes first, the hidden ones are dimmed. `Enter` on a hidden window brings it to the front of its group, and moving any window of a group moves the whole group.
 - **Browser tabs:** Brave, Chromium, and Chrome windows show up to twelve tabs. Click a tab to jump straight to it.
 - **Media:** a speaker marks windows and browser tabs that play music or video, bright while they play and faded while they are paused. Click the speaker or press `Ctrl+Space` to play or pause without leaving the overview. The speaker in the search bar, or `Ctrl+M`, shows only windows with media; press `Ctrl+M` again to step to the next one.
-- **Start apps:** the `+` on a tile, or `Ctrl+N`, opens your app list and starts the app on that workspace.
+- **Start apps:** the `+` on a tile, or `Ctrl+N`, opens your app list. Super-D places the app on that workspace only when the window class matches the desktop entry. A web app needs an app-specific match. If it opens with only a generic browser class, Super-D leaves it in place.
 - **Name workspaces:** right-click a tile header or press `F2` and type a name. Names stay on this device.
-- **Monitors:** every monitor has its own grid. Click a monitor name to see its workspaces, or switch a monitor off and on again.
+- **Monitors:** every monitor has its own grid. Click a monitor name to see its workspaces, or switch a monitor off and on again. Super-D remembers each layout by monitor description and connector. The last active monitor stays on even while streaming.
 - **Other devices:** see and control the windows of your other Omarchy machines, and show a window of another machine live on this one. This is off until you turn it on, see [Other devices](#other-devices).
 
 ## Keys and mouse
@@ -80,7 +80,7 @@ All three options are off after a fresh install. Turn them on in the options (`C
 
 To see machine B on machine A, turn on "Show other devices" on A and "Share my windows" on B. To act on B from A, also turn on "Allow control from other devices" on B.
 
-**Show here:** Shift+click a window of another machine to see it live in a window on this one. You can type, click, and scroll in it, and the remote window follows when you resize it. What you type goes to the window that has the focus on the other machine; that is the streamed window unless something there takes the focus. Close the stream window to send the window back. This needs build tools on both machines, see [Requirements](#requirements).
+**Show here:** Shift+click a window of another machine to see it live in a window on this one. You can type, click, and scroll in it, and the remote window follows when you resize it. While the other machine checks focus, keys and subsequent clicks wait in order. Super-D releases a key it already sent immediately. If focus changes or the check fails, Super-D discards all waiting input. Leave and refocus the viewer to resume typing. Avoid typing while someone else uses the sharing machine. Focus can change between the check and delivery. Closing the viewer returns the window and restores its full-screen or maximized mode. On a machine without a monitor, windows return when the last stream ends. This needs build tools on both machines, see [Requirements](#requirements).
 
 ## Privacy
 
@@ -92,13 +92,13 @@ To see machine B on machine A, turn on "Show other devices" on A and "Share my w
 ## Requirements
 
 - Omarchy with the Quickshell-based shell and Hyprland 0.56 with a Lua configuration.
-- `python3` 3.11 or newer, `jq`, and `bash`. Omarchy ships them.
+- `python3` 3.11 or newer, `jq`, `libxkbcommon`, and `bash`. Omarchy ships them.
 - For other devices: Tailscale on every machine, same Tailscale user.
 - For Show here, on both machines: `base-devel`, `wayland`, `wayland-protocols`, `ffmpeg`, `libva`, `libdrm`, and `mesa`. An AMD or Intel machine that shares a window encodes with VA-API. An NVIDIA machine encodes with NVENC and falls back to software encoding when NVENC is unavailable. An NVIDIA machine that views a stream also needs `libva-nvidia-driver`, or it decodes in software.
 
 ## Settings
 
-Open the options with `Ctrl ,` or the gear in the search bar. There you change the language (English or German, English by default), the interface size, the device options, the shortcut, and the keypad keys. The options also show the state of every connected machine and stream.
+Open the options with `Ctrl ,` or the gear in the search bar. There you change the language (English or German, English by default), the interface size, the device options, the shortcut, and the keypad keys. While Options is open, `Esc` and `Ctrl ,` close it. Options absorbs the other overview keys. The options also show the state of every connected machine and stream.
 
 ## Update and uninstall
 
@@ -119,6 +119,7 @@ rm -rf ~/.local/state/super-d ~/.cache/super-d ~/.local/state/romarchy/shortcuts
 - **An action on another machine fails:** the reason appears next to its name, or as a notification when the overview is closed.
 - **A local action does nothing:** failed actions go to `~/.local/state/super-d/actions.log`. Create an empty file `trace` in that folder to trace the window action script.
 - **"The stream program could not be built on this device":** the build failed, mostly because build tools for Show here are missing. `link.log` holds the compiler output.
+- **Settings are unavailable:** Super-D leaves unreadable settings and monitor layouts untouched. An unreadable stream record blocks new streams from that machine. Check the files under `~/.local/state/super-d/`. Once access returns and no streams are active, the next stream request retries recovery.
 - **A key does nothing:** open the options and check the shortcut. The options say when another binding took the key.
 - **No tabs for a browser:** Super-D reads tabs only from Brave, Chromium, and Google Chrome in their default `~/.config` folders.
 - **No speaker on a player:** Super-D sees players that report to the desktop over MPRIS, the standard media interface on Linux. mpv needs the `mpv-mpris` package.

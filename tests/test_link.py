@@ -123,7 +123,7 @@ class Actions(unittest.TestCase):
         self.assertEqual(self.plan(op='monitor', monitor='DP-1', action='disable'), ['monitor', 'DP-1', 'disable'])
         self.assertEqual(self.plan(op='monitor-workspace', monitor='HDMI-A-1', slot=10),
                          ['monitor-workspace', 'HDMI-A-1', '10'])
-        single = dict(STATE, monitors=[STATE['monitors'][0], STATE['monitors'][2]])
+        single = dict(STATE, monitors=[STATE['monitors'][0], STATE['monitors'][2], {'name': 'SD-1'}])
         with self.assertRaises(ValueError):
             link.plan_action(single, {'op': 'monitor', 'monitor': 'DP-1', 'action': 'disable'})
 
@@ -274,13 +274,22 @@ class Streams(unittest.TestCase):
             link.stream_origin(self.STATE, '0xa2', {'0xa9': dict(streams['0xa9'], closing=True)})
 
     def test_followers_are_new_windows_on_the_screen_of_a_shown_window(self):
-        state = {'clients': [{'address': '0xa1', 'monitor': 0}, {'address': '0xa2', 'monitor': 2},
-                             {'address': '0xa3', 'monitor': 2}, {'address': 'x; rm', 'monitor': 2}],
-                 'monitors': self.STATE['monitors']}
+        owner = self.STATE['clients'][1]
+        state = dict(self.STATE, clients=self.STATE['clients'] + [
+            dict(owner, address='0xa3'), dict(owner, address='x; rm')])
         self.assertEqual(link.followers(state, {'0xa2'}), [('0xa3', '0xa2')])
         self.assertEqual(link.followers(state, {'0xa2', '0xa3'}), [])
         self.assertEqual(link.followers(state, {'0xa1'}), [])
         self.assertEqual(link.followers(None, {'0xa2'}), [])
+
+    def test_another_workspace_on_the_same_output_is_independent(self):
+        other = dict(address='0xa3', monitor=2, workspace={'id': 5}, fullscreen=1)
+        state = dict(self.STATE, clients=self.STATE['clients'] + [other])
+        streams = {'0xa2': dict(output='SD-1', workspace='71', target='4', monitor='FALLBACK', focused='FALLBACK')}
+        self.assertEqual(link.followers(state, {'0xa2'}), [])
+        origin = link.stream_origin(state, '0xa3', streams)
+        self.assertIsNone(origin['parent'])
+        self.assertEqual(origin['target'], '5')
 
     def test_origin_refuses_unknown_and_already_shown_windows(self):
         for address, reason in (('0xdead', 'unknown window'), ('0xa2', 'already shown'), ('x', 'unknown window')):
@@ -309,28 +318,6 @@ class Streams(unittest.TestCase):
         self.assertEqual(link.free_output(self.STATE, {'x': {'output': 'SD-2'}}), 'SD-3')
         self.assertEqual(link.output_position('SD-3'), (60000, 30000))
 
-    def test_leftovers_go_back_where_they_came_from(self):
-        monitors = [{'id': 0, 'name': 'DP-1', 'focused': True, 'activeWorkspace': {'id': 3, 'name': '3'}},
-                    {'id': 1, 'name': 'HDMI-A-1', 'activeWorkspace': {'id': 11, 'name': '11'}},
-                    {'id': 7, 'name': 'SD-1', 'activeWorkspace': {'id': 71, 'name': '71'}},
-                    {'id': 8, 'name': 'SD-2', 'activeWorkspace': {'id': 81, 'name': '81'}}]
-        clients = [{'address': '0xa1', 'monitor': 7}, {'address': '0xa2', 'monitor': 8}, {'address': '0xa3', 'monitor': 0},
-                   {'address': 'x; rm', 'monitor': 7}]
-        journal = {'0xa1': {'output': 'SD-1', 'target': '12', 'monitor': 'HDMI-A-1', 'focused': 'DP-1'}}
-        self.assertEqual(link.leftover_actions(journal, clients, monitors), [
-            ['fullscreen', '0xa1', 'unset'], ['move', '0xa1', '12', 'HDMI-A-1'],
-            ['fullscreen', '0xa2', 'unset'], ['move', '0xa2', '3', 'DP-1'],
-            ['output-remove', 'SD-1'], ['output-remove', 'SD-2'], ['focus-monitor', 'DP-1']])
-
-    def test_leftovers_ignore_bad_journal_entries(self):
-        monitors = [{'id': 0, 'name': 'DP-1', 'focused': True, 'activeWorkspace': {'id': 3, 'name': '3'}},
-                    {'id': 7, 'name': 'SD-1', 'activeWorkspace': {'id': 71, 'name': '71'}}]
-        journal = {'0xa1': {'target': '-1', 'monitor': 'gone'}}
-        self.assertEqual(link.leftover_actions(journal, [{'address': '0xa1', 'monitor': 7}], monitors), [
-            ['fullscreen', '0xa1', 'unset'], ['move', '0xa1', '3', 'DP-1'], ['output-remove', 'SD-1'],
-            ['focus-monitor', 'DP-1']])
-        self.assertEqual(link.leftover_actions({}, [], monitors[:1]), [])
-
     def test_home_monitor_skips_stream_outputs_and_missing_monitors(self):
         monitors = [{'name': 'SD-1', 'focused': True}, {'name': 'DP-1'}, {'name': 'HDMI-A-1', 'disabled': True}]
         self.assertEqual(link.home_monitor(monitors, ('HDMI-A-1', 'FALLBACK')), 'DP-1')
@@ -343,6 +330,240 @@ class Streams(unittest.TestCase):
         width, height, pw, ph = link.fit_window((4000, 2000), (2560, 1440), 1.0)
         self.assertLessEqual(width, 2560 * 0.85)
         self.assertEqual((pw, ph), (width // 2 * 2, height // 2 * 2))
+
+
+class Returns(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(unittest.mock.patch.object(asyncio, 'to_thread', return_value=home))
+        self.enterContext(unittest.mock.patch.object(link, 'OUTPUT_WAIT', 0.02))
+        self.hub = link.Hub(unittest.mock.Mock(state=home, cache=home, control=True))
+        self.hub.journal_ready = True
+        self.hub.run_action = self.action
+        self.hub.local.request = self.request
+        self.home = {'name': 'FALLBACK', 'id': 0, 'focused': True, 'activeWorkspace': {'id': 3}}
+        self.monitors, self.clients, self.calls = [], {}, []
+        self.failure = None
+
+    def stream(self, n, mode):
+        address, output = '0xa%d' % n, 'SD-%d' % n
+        self.monitors.append({'id': n, 'name': output})
+        self.clients[address] = dict(address=address, monitor=n, workspace={'id': 70 + n}, fullscreen=2)
+        stream = dict(address=address, output=output, output_id=n, target=str(n + 3), monitor=self.home['name'],
+                      focused=self.home['name'], touched=True, moved=True, released=False, fullscreen=mode,
+                      workspace=str(70 + n), settled=True, closing=False)
+        self.hub.streams[address] = stream
+        self.assertTrue(self.hub.save_journal())
+        return stream
+
+    def journal(self):
+        with open(self.hub.journal_path()) as f:
+            return json.load(f)
+
+    async def request(self, command):
+        if command == 'j/clients':
+            return list(self.clients.values())
+        self.assertEqual(command, 'j/monitors all')
+        return self.monitors or [self.home]
+
+    async def action(self, argv):
+        self.assertTrue(self.hub.action_lock.locked())
+        self.calls.append(argv)
+        op, address, *args = argv
+        if argv == self.failure:
+            return False, 'failed'
+        if op == 'output-remove':
+            self.monitors = [m for m in self.monitors if m['name'] != address]
+        elif op == 'move':
+            self.assertIn(self.home, await self.request('j/monitors all'))
+            self.clients[address].update(monitor=0, workspace={'id': int(args[0])})
+        elif op == 'fullscreen':
+            self.clients[address]['fullscreen'] = {'unset': 0, 'maximize': 1, 'set': 2}[args[0]]
+        return True, ''
+
+    def returned(self, n, mode):
+        client = self.clients['0xa%d' % n]
+        self.assertEqual((client['monitor'], client['workspace']['id'], client['fullscreen']), (0, n + 3, mode))
+
+    async def restart(self):
+        self.hub.streams.clear()
+        self.hub.journal_ready = False
+        await self.hub.recover()
+
+    async def test_leftovers_use_their_saved_or_focused_workspace(self):
+        self.home['name'] = 'DP-1'
+        self.monitors = [self.home]
+        self.stream(1, 1)
+        self.monitors.append({'id': 2, 'name': 'SD-2', 'activeWorkspace': {'id': 72}})
+        self.clients['0xa2'] = dict(address='0xa2', monitor=2, workspace={'id': 72}, fullscreen=2)
+        self.clients['0xa3'] = dict(address='0xa3', monitor=0, workspace={'id': 3}, fullscreen=0)
+        self.clients['invalid'] = dict(address='invalid', monitor=2)
+        await self.restart()
+        self.returned(1, 1)
+        self.assertEqual(self.clients['0xa2']['workspace']['id'], 3)
+        self.assertEqual(self.monitors, [self.home])
+        self.assertFalse(any(c[1] in ('0xa3', 'invalid') for c in self.calls))
+        self.assertEqual(self.journal(), {})
+
+    async def test_leftovers_ignore_bad_targets(self):
+        self.home['name'] = 'DP-1'
+        self.monitors = [self.home]
+        self.stream(1, 0)
+        with open(self.hub.journal_path(), 'w') as f:
+            json.dump({'0xa1': {'target': '-1', 'monitor': 'gone'}}, f)
+        await self.restart()
+        self.assertIn(['move', '0xa1', '3', 'DP-1'], self.calls)
+        self.assertEqual(self.journal(), {})
+
+    async def test_one_failed_move_is_retried(self):
+        async def fail_once(argv):
+            if argv[0] == 'move':
+                self.hub.run_action = self.action
+                return False, 'failed'
+            return await self.action(argv)
+
+        self.hub.run_action = fail_once
+        await self.hub.teardown(self.stream(1, 2))
+        self.returned(1, 2)
+        self.assertEqual(self.journal(), {})
+
+    async def test_headless_recovery_only_returns_stream_workspace_windows(self):
+        self.stream(1, 0)
+        self.clients['0xa2'] = dict(address='0xa2', monitor=1, workspace={'id': 5}, fullscreen=1)
+        self.clients['0xa3'] = dict(address='0xa3', monitor=1, workspace={'id': 71}, fullscreen=2)
+        await self.restart()
+        self.returned(1, 0)
+        self.assertEqual(self.clients['0xa3']['workspace']['id'], 4)
+        self.assertFalse(any(call[1] == '0xa2' for call in self.calls))
+        self.assertEqual(self.clients['0xa2']['workspace']['id'], 5)
+        self.assertEqual(self.clients['0xa2']['fullscreen'], 1)
+
+    async def test_unchanged_return_only_writes_to_clear_and_retries_once(self):
+        stream = self.stream(1, 1)
+        writes = []
+        replace = os.replace
+
+        def fail_once(src, dst):
+            with open(src) as f:
+                writes.append(json.load(f))
+            if len(writes) == 1:
+                raise OSError('busy')
+            replace(src, dst)
+
+        with unittest.mock.patch.object(os, 'replace', fail_once):
+            await self.hub.teardown(stream)
+        self.returned(1, 1)
+        self.assertEqual(self.monitors, [])
+        self.assertEqual(writes, [{}, {}])
+        self.assertEqual(self.journal(), {})
+
+    async def test_failed_journal_writes_do_not_stop_cleanup(self):
+        stream = self.stream(1, 2)
+        self.clients['0xa2'] = dict(address='0xa2', monitor=1, workspace={'id': 71}, fullscreen=2)
+        with unittest.mock.patch.object(os, 'replace', side_effect=OSError('full')):
+            await self.hub.teardown(stream)
+        self.returned(1, 2)
+        self.assertEqual(self.clients['0xa2']['workspace']['id'], 4)
+        self.assertEqual(self.monitors, [])
+        self.assertFalse(self.hub.journal_ready)
+        await self.restart()
+        self.assertEqual(self.journal(), {})
+
+    async def test_restart_after_release_keeps_the_chosen_workspace(self):
+        self.home['name'] = 'DP-1'
+        self.monitors.append(self.home)
+        self.stream(1, 1)
+        self.clients['0xa1'].update(monitor=0, workspace={'id': 7})
+        self.hub.local.state = dict(clients=list(self.clients.values()), monitors=self.monitors)
+        self.hub.check_streams()
+        await self.restart()
+        self.assertEqual(self.clients['0xa1']['workspace']['id'], 7)
+        self.assertEqual(self.clients['0xa1']['fullscreen'], 1)
+        self.assertEqual(self.journal(), {})
+
+    async def test_invalid_journal_blocks_the_next_stream_without_replacement(self):
+        with open(self.hub.journal_path(), 'w') as f:
+            f.write('{')
+        await self.restart()
+        sub = unittest.mock.Mock(host='viewer', ip='viewer')
+        await self.hub.serve_stream(sub, Streams.REQUEST)
+        self.assertFalse(json.loads(sub.push.call_args.args[0])['ok'])
+        with open(self.hub.journal_path()) as f:
+            self.assertEqual(f.read(), '{')
+
+    async def test_two_headless_returns_wait_for_the_last_output(self):
+        first, second = self.stream(1, 2), self.stream(2, 1)
+        with unittest.mock.patch.object(asyncio, 'sleep') as sleep:
+            await self.hub.teardown(first)
+            sleep.assert_not_awaited()
+        self.assertEqual(set(self.journal()), {'0xa1', '0xa2'})
+        self.assertEqual(self.monitors, [{'id': 2, 'name': 'SD-2'}])
+        await self.hub.teardown(second)
+        self.returned(1, 2)
+        self.returned(2, 1)
+        self.assertEqual(self.journal(), {})
+
+    async def test_restart_returns_a_headless_window_after_output_removal(self):
+        self.stream(1, 2)
+        delayed = True
+
+        async def request(command):
+            nonlocal delayed
+            if command == 'j/monitors all' and not self.monitors and delayed:
+                delayed = False
+                return []
+            return await self.request(command)
+
+        self.hub.local.request = request
+        await self.restart()
+        self.assertFalse(delayed)
+        self.returned(1, 2)
+        self.assertEqual(self.journal(), {})
+
+    async def test_failed_return_survives_until_verified(self):
+        for command in (['move', '0xa1', '4', 'DP-1'], ['fullscreen', '0xa1', 'maximize']):
+            with self.subTest(command=command):
+                self.home['name'] = 'DP-1'
+                self.monitors = [self.home]
+                self.failure = command
+                await self.hub.teardown(self.stream(1, 1))
+                self.assertIn('0xa1', self.journal())
+                self.failure = None
+                await self.restart()
+                self.returned(1, 1)
+                self.assertEqual(self.journal(), {})
+
+    async def test_success_without_a_move_or_mode_change_keeps_the_record(self):
+        for ignored in ('move', 'maximize'):
+            with self.subTest(ignored=ignored):
+                async def ignore_command(argv):
+                    if ignored in argv:
+                        return True, ''
+                    return await self.action(argv)
+
+                self.hub.run_action = ignore_command
+                await self.hub.teardown(self.stream(1, 1))
+                self.assertIn('0xa1', self.journal())
+                self.hub.run_action = self.action
+                await self.restart()
+                self.returned(1, 1)
+
+    async def test_next_request_retries_a_startup_timeout(self):
+        self.hub.local.request = unittest.mock.AsyncMock(side_effect=TimeoutError)
+        await self.restart()
+        self.assertFalse(self.hub.journal_ready)
+        self.hub.local.request = self.request
+        self.hub.local.state = Streams.STATE
+        self.clients['0xa1'] = dict(Streams.STATE['clients'][0], fullscreen=0)
+
+        async def prepare(stream, ip):
+            if not self.hub.save_journal():
+                raise ValueError('stream setup failed')
+
+        self.hub.prepare = prepare
+        sub = unittest.mock.Mock(host='viewer', ip='viewer')
+        await self.hub.serve_stream(sub, Streams.REQUEST)
+        self.assertTrue(json.loads(sub.push.call_args.args[0])['ok'])
 
 
 FAKE_HELPER = r"""
@@ -358,6 +579,8 @@ elif op == 'output-remove':
     state['outputs'].pop(sys.argv[2], None)
 elif op == 'move':
     state['moves'][sys.argv[2]] = [sys.argv[3], sys.argv[4]]
+elif op == 'fullscreen':
+    state.setdefault('modes', {})[sys.argv[2]] = {'unset': 0, 'maximize': 1, 'set': 2}[sys.argv[3]]
 elif op == 'launch':
     address = '0xc%d' % (len(state.get('launched', [])) + 1)
     state.setdefault('launched', []).append([address, sys.argv[2], sys.argv[3]])
@@ -511,9 +734,10 @@ class Hypr:
         if command == 'j/clients':
             names = {m['name']: m['id'] for m in self.answer('j/monitors all')}
             for address, app, target in extra.get('launched', []):
-                data.append({'address': address, 'mapped': True, 'class': app, 'title': app, 'monitor': 0,
+                data.append({'address': address, 'mapped': True, 'class': app, 'title': app, 'monitor': 0, 'fullscreen': 0,
                              'workspace': {'id': int(target), 'name': target}, 'at': [0, 0], 'size': [800, 600]})
             for client in data:
+                client['fullscreen'] = extra.get('modes', {}).get(client['address'], client.get('fullscreen'))
                 move = extra['moves'].get(client['address'])
                 if move:
                     client['workspace'] = {'id': int(move[0]), 'name': move[0]}
@@ -679,7 +903,7 @@ class Mesh(unittest.TestCase):
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
             port = s.getsockname()[1]
-        client = {'address': '0xb1', 'mapped': True, 'class': 'kitty', 'title': 'B-one',
+        client = {'address': '0xb1', 'mapped': True, 'class': 'kitty', 'title': 'B-one', 'fullscreen': 0,
                   'workspace': {'id': 1, 'name': '1'}, 'monitor': 0, 'at': [0, 0], 'focusHistoryID': 0}
         browser = dict(client, address='0xb2', pid=4242, **{'class': 'brave-browser', 'title': 'Docs - Brave'})
         self.a = Daemon(root, 'a', '127.0.0.1', port, '127.0.0.2', [('127.0.0.3', 2, 'stranger', True, 'linux')])
@@ -825,6 +1049,7 @@ class Mesh(unittest.TestCase):
         self.until(lambda: 'sender done' in self.stream_log())
 
     def test_show_here_restores_the_window_on_a_device_without_monitor(self):
+        self.hypr_b.data['j/clients'][0]['fullscreen'] = 2
         self.hypr_b.data['j/monitors all'][0]['name'] = 'FALLBACK'
         self.hypr_b.data['j/workspaces'][0]['monitor'] = 'FALLBACK'
         self.a.start()
@@ -836,8 +1061,8 @@ class Mesh(unittest.TestCase):
                                         'move 0xb1 71 SD-1', 'fullscreen 0xb1 set'])
         self.until(lambda: 'sender 0xb1 SD-1' in self.stream_log())
         open(os.path.join(self.root, 'close'), 'w').close()
-        self.until(lambda: len(self.b.ran()) >= 8)
-        self.assertEqual(self.b.ran()[4:], ['fullscreen 0xb1 unset', 'output-remove SD-1', 'move 0xb1 1 FALLBACK',
+        self.until(lambda: len(self.b.ran()) >= 9)
+        self.assertEqual(self.b.ran()[4:], ['output-remove SD-1', 'fullscreen 0xb1 unset', 'move 0xb1 1 FALLBACK', 'fullscreen 0xb1 set',
                                             'focus-monitor FALLBACK'])
 
     def test_windows_opened_inside_a_stream_follow_it(self):
@@ -890,7 +1115,10 @@ class Mesh(unittest.TestCase):
         self.assertEqual(self.b.ran()[:4], ['fullscreen 0xb1 unset', 'move 0xb1 4 DP-1', 'output-remove SD-1',
                                             'focus-monitor DP-1'])
         journal = os.path.join(self.b.home, 'state', 'streams.json')
-        self.until(lambda: open(journal).read() == '{}')
+        def empty():
+            with open(journal) as f:
+                return json.load(f) == {}
+        self.until(empty)
 
     def test_stream_requests_are_validated(self):
         self.a.start()
@@ -993,7 +1221,40 @@ class Hardening(unittest.TestCase):
         self.assertEqual(module.clean(dict(good, **{'[os.exit()]': 1})), good)
         self.assertEqual(module.clean({'mode': 'x', 'position': '1', 'scale': True, 'transform': 9}), {})
 
-    def test_a_remote_start_never_takes_a_foreign_window(self):
+    def test_web_app_never_claims_an_existing_browser(self):
+        with open(os.path.join(PLUGIN, 'window-action.sh')) as f:
+            text = f.read()
+        body = text[text.index('class_match='):text.index('launch_app() {')]
+        script = """hyprctl() { printf '%s' "$clients"; }
+        clients=$1
+        """ + body + """launched '["0x2"]' "$2" yes"""
+        clients = [{'mapped': True, 'address': '0x2', 'class': 'Chromium'},
+                   {'mapped': True, 'address': '0x3', 'class': 'unmatched'}]
+
+        def found(command='chromium --app=https://notes.example/', wm_class='Chromium'):
+            fields = {'Exec': command, 'StartupWMClass': wm_class}
+            names = ','.join(apps.classes('notes', fields))
+            return subprocess.check_output(['bash', '-c', script, 'bash', json.dumps(clients), names], text=True).strip()
+
+        self.assertEqual(found(), '')
+        self.assertEqual(found('chromium --app-id=notes'), '')
+        self.assertEqual(found('wrapper chromium --app-id=notes'), '')
+        self.assertEqual(found('omarchy-launch-webapp'), '')
+        self.assertEqual(found('chromium'), '0x2')
+        for url in ('HTTPS://notes.example/mail', '%u', 'file:///mail'):
+            with self.subTest(url=url):
+                self.assertEqual(found('chromium --app=' + url), '')
+        clients[0]['class'] = 'chrome-notes.example__calendar-Default'
+        clients[1]['class'] = 'Chromium'
+        self.assertEqual(found('chromium --app=https://notes.example/mail', 'chrome-notes.example__mail-Default'), '')
+        self.assertEqual(found(), '')
+        clients[1]['class'] = 'chrome-notes.example__mail-Default'
+        self.assertEqual(found('chromium --app=HTTPS://notes.example/mail?view=1'), '0x3')
+        self.assertEqual(found('chromium --app=https://notes.example/mai'), '')
+        clients[1]['class'] = 'chrome-notes.example__-Default'
+        self.assertEqual(found(), '0x3')
+
+    def test_launch_never_takes_a_foreign_window(self):
         with open(os.path.join(os.path.dirname(link.__file__), 'window-action.sh')) as f:
             text = f.read()
         body = text[text.index("class_match="):text.index('launch_app() {')]
@@ -1002,9 +1263,11 @@ class Hardening(unittest.TestCase):
         def found(mode, clients=clients, names='wanted'):
             script = "hyprctl() { printf '%s' '" + clients + "'; }\n" + body + '\nlaunched "[]" "' + names + '" no ' + mode
             return subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True).stdout.strip()
-        self.assertEqual((found('silent'), found('follow')), ('', '0x2'))
+        self.assertEqual((found('silent'), found('follow')), ('', ''))
+        both = clients[:-1] + ',{"mapped":true,"address":"0x3","class":"wanted"}]'
+        self.assertEqual(found('follow', both), '0x3')
         web = clients.replace('other', 'chrome-discord.com__channels_@me-Default')
-        self.assertEqual((found('silent', web, '*-discord.com__'), found('silent', web, '*-cord.com__')), ('0x2', ''))
+        self.assertEqual((found('silent', web, '*-discord.com__channels_@me'), found('silent', web, '*-discord.com__')), ('0x2', ''))
         other = clients.replace('other', 'chrome-other-example.com__-Default')
         self.assertEqual(found('silent', other, '*-example.com__'), '')
 
@@ -1089,7 +1352,7 @@ class Hardening(unittest.TestCase):
         self.assertEqual((accepted(value), accepted('a"b')), (value, ''))
 
     def test_classes_of_web_apps_and_terminal_tools(self):
-        self.assertIn('*-discord.com__', apps.classes('Discord', {'Exec': 'omarchy-launch-webapp "https://discord.com/channels/@me"'}))
+        self.assertIn('*-discord.com__channels_@me', apps.classes('Discord', {'Exec': 'omarchy-launch-webapp "https://discord.com/channels/@me"'}))
         self.assertIn('tui.float', apps.classes('Disk Usage', {'Exec': 'xdg-terminal-exec --app-id=TUI.float -e dua'}))
 
 
@@ -1112,6 +1375,35 @@ class StreamOwner(unittest.TestCase):
             hub.torn.append(stream['address'])
         hub.teardown = teardown
         return hub
+
+    def test_keys_need_current_confirmed_focus(self):
+        hub = self.hub()
+        hub.action_lock = asyncio.Lock()
+        hub.identity = Hardening().identity('100.1.1.1', 7)
+        stream = hub.streams['0xb1']
+        proc = stream['sender'] = unittest.mock.Mock(returncode=None)
+        proc.stdin.is_closing.return_value = False
+        hub.local = unittest.mock.Mock()
+
+        async def check(success, active, late=False):
+            focus = stream['focus'] = {'on': True}
+            hub.run_action = unittest.mock.AsyncMock(return_value=(success, ''))
+
+            async def read(command):
+                self.assertEqual(command, 'j/activewindow')
+                if late:
+                    stream['focus'] = {'on': False}
+                if active is None:
+                    raise OSError()
+                return {'address': active}
+
+            hub.local.request = read
+            await asyncio.gather(hub.stream_focus(stream, focus), hub.confirm_keys(stream, focus, 7))
+            return proc.stdin.write.call_args.args[0]
+
+        for ok, active, late in [(False, '0xb1', False), (True, '0xb2', False), (True, None, False), (True, '0xb1', True)]:
+            self.assertEqual(asyncio.run(check(ok, active, late)), struct.pack('<IB', 7, 0))
+        self.assertEqual(asyncio.run(check(True, '0xb1')), struct.pack('<IB', 7, 1))
 
     def test_only_the_viewer_ends_or_resizes_its_stream(self):
         hub = self.hub()

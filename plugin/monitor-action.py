@@ -25,18 +25,23 @@ def clean(previous):
     return {key: previous[key] for key, valid in checks.items() if key in previous and valid(previous[key])}
 
 
+def layout_key(monitor):
+    name = monitor['name']
+    return f"{monitor.get('description', name)} #{name}"
+
+
 def plan(monitors, name, enabled, saved):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', name):
         raise ValueError('Invalid monitor connector')
     monitor = next((m for m in monitors if m['name'] == name), None)
     if monitor is None:
         raise ValueError('Monitor is not connected')
-    active = [m for m in monitors if not m.get('disabled', False)]
+    active = [m for m in monitors if not m.get('disabled') and not re.fullmatch(r'SD-[0-9]{1,2}', m['name'])]
     if not enabled and not monitor.get('disabled', False) and len(active) <= 1:
         raise ValueError('Cannot disable the last active monitor')
     rule = {'output': name, 'disabled': not enabled}
     if enabled:
-        previous = saved.get(monitor.get('description', name)) if isinstance(saved, dict) else None
+        previous = saved.get(layout_key(monitor), saved.get(monitor.get('description', name)))
         rule.update(clean(previous))
     return monitor, rule
 
@@ -56,15 +61,15 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = state / 'monitors.json'
         try:
-            saved = json.loads(path.read_text()) if path.exists() else {}
-        except ValueError:
+            saved = json.loads(path.read_text())
+        except FileNotFoundError:
             saved = {}
         if not isinstance(saved, dict):
-            saved = {}
+            raise ValueError('Invalid monitor layouts')
         monitors = json.loads(hypr('-j', 'monitors', 'all'))
         monitor, rule = plan(monitors, name, action == 'enable', saved)
         if action == 'disable' and not monitor.get('disabled', False):
-            saved[monitor.get('description', name)] = {
+            saved[layout_key(monitor)] = {
                 'mode': f"{monitor['width']}x{monitor['height']}@{monitor['refreshRate']}",
                 'position': f"{monitor['x']}x{monitor['y']}",
                 'scale': monitor['scale'], 'transform': monitor['transform']}

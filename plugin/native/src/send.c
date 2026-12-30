@@ -87,6 +87,8 @@ struct sender {
     uint64_t frame_time;
     uint64_t encode_stamp;
     int frame_state;
+    unsigned consecutive_failures;
+    uint64_t retry_at;
     int next_index;
     bool force_idr;
     int control;
@@ -98,6 +100,15 @@ struct sender {
     uint64_t keymap_hash;
     uint32_t keys[MAX_KEYS];
     int key_count;
+    bool focused;
+    uint32_t check;
+    uint64_t deadline;
+    struct {
+        char kind;
+        uint8_t data[20];
+    } pending[128];
+    unsigned queued, checking;
+    bool merge_motion;
     uint32_t buttons[MAX_KEYS];
     int button_count;
     bool running;
@@ -434,8 +445,14 @@ static void finish_frame(struct sender *s)
     }
     if (state < 0) {
         s->failures++;
+        s->buffers[index].damaged_once = false;
+        if (++s->consecutive_failures > 5)
+            stop(s, "capture failed repeatedly");
+        else
+            s->retry_at = now + (20000u << (s->consecutive_failures - 1));
         return;
     }
+    s->consecutive_failures = 0;
     s->next_index = (index + 1) % CAPTURE_BUFFERS;
     if (!s->reconfigure)
         request_frame(s);
@@ -526,25 +543,51 @@ static void release_input(struct sender *s)
     s->key_count = s->button_count = 0;
 }
 
-static void handle_control(struct sender *s, char kind, const uint8_t *payload, uint32_t size)
+static void discard_keys(struct sender *s)
+{
+    s->focused = false;
+    s->queued = s->checking = 0;
+    release_input(s);
+}
+
+static void check_keys(struct sender *s)
+{
+    if (!s->queued || s->checking)
+        return;
+    s->checking = s->queued;
+    s->deadline = now_us() + 2000000;
+    emit("keys", "\"id\":%u", ++s->check);
+}
+
+static bool delivered_release(struct sender *s, char kind, const uint8_t *payload)
+{
+    if (kind != MSG_KEY || get_u32(payload + 4))
+        return false;
+    uint32_t key = get_u32(payload);
+    for (int i = 0; i < s->key_count; i++)
+        if (s->keys[i] == key)
+            return true;
+    return false;
+}
+
+static void deliver_input(struct sender *s, char kind, const uint8_t *payload)
 {
     uint32_t time = now_ms();
     switch (kind) {
-    case MSG_IDR:
-        s->force_idr = true;
+    case MSG_KEY: {
+        uint32_t key = get_u32(payload), state = !!get_u32(payload + 4);
+        if (state && s->key_count == MAX_KEYS)
+            break;
+        track(s->keys, &s->key_count, key, state);
+        zwp_virtual_keyboard_v1_key(s->keyboard, time, key, state);
         break;
-    case MSG_TIME:
-        if (size >= 8) {
-            uint8_t reply[16];
-            memcpy(reply, payload, 8);
-            uint64_t now = now_us();
-            put_u32(reply + 8, (uint32_t)now);
-            put_u32(reply + 12, (uint32_t)(now >> 32));
-            send_message(s->control, MSG_TIME, reply, sizeof reply);
-        }
+    }
+    case MSG_MODIFIERS:
+        zwp_virtual_keyboard_v1_modifiers(s->keyboard, get_u32(payload), get_u32(payload + 4),
+                                          get_u32(payload + 8), get_u32(payload + 12));
         break;
     case MSG_MOTION:
-        if (size >= 16 && ensure_pointer(s)) {
+        if (ensure_pointer(s)) {
             double x = get_f64(payload), y = get_f64(payload + 8);
             x = x < 0 ? 0 : x > 1 ? 1 : x;
             y = y < 0 ? 0 : y > 1 ? 1 : y;
@@ -553,7 +596,7 @@ static void handle_control(struct sender *s, char kind, const uint8_t *payload, 
         }
         break;
     case MSG_BUTTON:
-        if (size >= 8 && ensure_pointer(s)) {
+        if (ensure_pointer(s)) {
             uint32_t button = get_u32(payload), state = get_u32(payload + 4) ? 1 : 0;
             track(s->buttons, &s->button_count, button, state);
             zwlr_virtual_pointer_v1_button(s->pointer, time, button, state);
@@ -561,7 +604,7 @@ static void handle_control(struct sender *s, char kind, const uint8_t *payload, 
         }
         break;
     case MSG_AXIS:
-        if (size >= 20 && ensure_pointer(s)) {
+        if (ensure_pointer(s)) {
             uint32_t axis = get_u32(payload) ? 1 : 0, source = get_u32(payload + 4);
             double value = get_f64(payload + 8);
             int32_t steps = (int32_t)get_u32(payload + 16);
@@ -576,29 +619,90 @@ static void handle_control(struct sender *s, char kind, const uint8_t *payload, 
             zwlr_virtual_pointer_v1_frame(s->pointer);
         }
         break;
+    }
+}
+
+static void confirmed_keys(struct sender *s, uint32_t id, bool ok)
+{
+    if (!s->checking || id != s->check)
+        return;
+    if (!ok || now_us() >= s->deadline) {
+        discard_keys(s);
+        return;
+    }
+    unsigned waiting = 0;
+    for (unsigned i = 0; i < s->queued; i++) {
+        char kind = s->pending[i].kind;
+        const uint8_t *data = s->pending[i].data;
+        if (i < s->checking || delivered_release(s, kind, data)
+            || (!waiting && kind != MSG_KEY && kind != MSG_MODIFIERS))
+            deliver_input(s, kind, data);
+        else
+            s->pending[waiting++] = s->pending[i];
+    }
+    s->queued = waiting;
+    s->checking = 0;
+}
+
+static bool queue_full(const struct sender *s)
+{
+    return s->queued == sizeof s->pending / sizeof s->pending[0];
+}
+
+static bool handle_control(struct sender *s, char kind, const uint8_t *payload, uint32_t size)
+{
+    switch (kind) {
+    case MSG_IDR:
+        s->force_idr = true;
+        break;
+    case MSG_TIME:
+        if (size >= 8) {
+            uint8_t reply[16];
+            memcpy(reply, payload, 8);
+            uint64_t now = now_us();
+            put_u32(reply + 8, (uint32_t)now);
+            put_u32(reply + 12, (uint32_t)(now >> 32));
+            send_message(s->control, MSG_TIME, reply, sizeof reply);
+        }
+        break;
     case MSG_KEYMAP:
         set_keymap(s, payload, size);
         break;
+    case MSG_MOTION:
+    case MSG_BUTTON:
+    case MSG_AXIS:
     case MSG_KEY:
-        if (size >= 8 && s->keyboard) {
-            uint32_t key = get_u32(payload), state = get_u32(payload + 4) ? 1 : 0;
-            track(s->keys, &s->key_count, key, state);
-            zwp_virtual_keyboard_v1_key(s->keyboard, time, key, state);
+    case MSG_MODIFIERS: {
+        bool keyboard = kind == MSG_KEY || kind == MSG_MODIFIERS;
+        unsigned length = kind == MSG_AXIS ? 20 : kind == MSG_KEY || kind == MSG_BUTTON ? 8 : 16;
+        if (size < length || (keyboard && (!s->focused || !s->keyboard)))
+            break;
+        if (delivered_release(s, kind, payload)) {
+            deliver_input(s, kind, payload);
+            wl_display_flush(s->display);
+        } else if (!keyboard && !s->queued) {
+            deliver_input(s, kind, payload);
+        } else if (kind == MSG_MOTION && s->merge_motion) {
+            memcpy(s->pending[s->queued - 1].data, payload, length);
+        } else if (queue_full(s)) {
+            return false;
+        } else {
+            s->pending[s->queued].kind = kind;
+            memcpy(s->pending[s->queued++].data, payload, length);
         }
+        s->merge_motion = kind == MSG_MOTION && s->queued;
         break;
-    case MSG_MODIFIERS:
-        if (size >= 16 && s->keyboard)
-            zwp_virtual_keyboard_v1_modifiers(s->keyboard, get_u32(payload), get_u32(payload + 4), get_u32(payload + 8),
-                                              get_u32(payload + 12));
-        break;
+    }
     case MSG_FOCUS:
         if (size >= 1) {
-            if (!payload[0])
-                release_input(s);
+            if (!payload[0] || s->focused)
+                discard_keys(s);
+            s->focused = payload[0] != 0;
             emit("focus", "\"on\":%s", payload[0] ? "true" : "false");
         }
         break;
     }
+    return true;
 }
 
 static int connect_control(const char *host, int port, const char *source)
@@ -702,37 +806,57 @@ int run_sender(int argc, char **argv)
     s.session = ext_image_copy_capture_manager_v1_create_session(s.captures, capture_source, 0);
     ext_image_copy_capture_session_v1_add_listener(s.session, &session_listener, &s);
     struct sd_message_buffer inbox = {0};
+    bool paused = false;
     uint64_t last_stats = now_us();
     while (s.running && !stop_requested) {
-        if (s.reconfigure && !s.frame) {
+        if (s.reconfigure && !s.frame)
             configure(&s);
-            if (s.configured)
+        int timeout = 500;
+        if (s.configured && !s.frame) {
+            uint64_t now = now_us();
+            if (now >= s.retry_at)
                 request_frame(&s);
+            else
+                timeout = (int)((s.retry_at - now + 999) / 1000);
         }
         while (wl_display_prepare_read(s.display) != 0)
             wl_display_dispatch_pending(s.display);
         wl_display_flush(s.display);
-        struct pollfd fds[2] = {{wl_display_get_fd(s.display), POLLIN, 0}, {s.control, POLLIN, 0}};
-        int ready = poll(fds, 2, 500);
+        bool resume = paused && !queue_full(&s);
+        struct pollfd fds[3] = {{wl_display_get_fd(s.display), POLLIN, 0}, {paused ? -1 : s.control, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+        int ready = poll(fds, 3, resume ? 0 : timeout);
         if (ready > 0 && fds[0].revents & POLLIN)
             wl_display_read_events(s.display);
         else
             wl_display_cancel_read(s.display);
         if (wl_display_dispatch_pending(s.display) < 0)
             stop(&s, "compositor gone");
-        if (ready > 0 && fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+        if (resume || (ready > 0 && fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             char kind;
             const uint8_t *payload;
             uint32_t size;
-            int got = read_message(s.control, &inbox, &kind, &payload, &size);
+            int got = resume ? pending_message(&inbox, &kind, &payload, &size)
+                             : read_message(s.control, &inbox, &kind, &payload, &size);
             if (got < 0)
                 stop(&s, "viewer gone");
-            while (got > 0) {
-                handle_control(&s, kind, payload, size);
+            while (got > 0 && handle_control(&s, kind, payload, size)) {
                 consume_message(&inbox);
                 got = pending_message(&inbox, &kind, &payload, &size);
             }
+            paused = got > 0;
         }
+        if (ready > 0 && fds[2].revents) {
+            uint8_t reply[5];
+            if (read(STDIN_FILENO, reply, sizeof reply) != sizeof reply)
+                stop(&s, "link gone");
+            else if (s.running && !stop_requested) {
+                confirmed_keys(&s, get_u32(reply), reply[4] == 1);
+                wl_display_flush(s.display);
+            }
+        }
+        if (s.checking && now_us() >= s.deadline)
+            discard_keys(&s);
+        check_keys(&s);
         if (s.frame && s.frame_state)
             finish_frame(&s);
         uint64_t now = now_us();

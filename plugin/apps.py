@@ -86,13 +86,26 @@ def localized(fields, key, langs):
 
 def classes(app_id, fields):
     found = [fields.get('StartupWMClass', ''), app_id, app_id.rsplit('.', 1)[-1]]
-    words = fields.get('Exec', '').split()
-    command = next((w for w in words if '=' not in w and w != 'env'), '')
-    found.append(os.path.basename(command))
-    found += re.findall(r'''--(?:app-id|class)[= ]["']?([^\s"']+)''', fields.get('Exec', ''))
-    out = ['*-' + host.lower() + '__' for host in re.findall(r'''webapp\s+["']?https?://([A-Za-z0-9.-]+)''', fields.get('Exec', ''))]
+    launch = fields.get('Exec', '')
+    command = next((w for w in launch.split() if '=' not in w and w != 'env'), '')
+    executable = os.path.basename(command).strip('"\'').lower()
+    found.append(executable)
+    found += re.findall(r'''--(?:app-id|class)[= ]["']?([^\s"']+)''', launch)
+    app = re.search(r'''(?:\bwebapp["']?|--app)(?:\s+|=|$)["']?([^\s"']*)''', launch)
+    out = []
+    if app:
+        url = re.fullmatch(r'https?://([a-z0-9.-]+)(?::[0-9]+)?(/[\w.@+/-]*)?(?:[?#].*)?', app[1], re.I | re.ASCII)
+        if url:
+            path = (url[2] or '/').replace('/', '_')
+            out.append(('*-' + url[1] + '_' + path).lower())
+    browsers = {'chromium', 'chromium-browser', 'chrome', 'google-chrome', 'google-chrome-stable',
+                'brave-browser', 'brave', 'vivaldi', 'vivaldi-stable', 'microsoft-edge', 'microsoft-edge-stable',
+                'opera', 'helium', 'firefox'}
+    web_app = app or re.search(r'--app-id[= ]', launch) and any(name.lower() in browsers for name in found)
     for name in found:
         name = name.lower()
+        if web_app and (name == executable or name in browsers):
+            continue
         if CLASS.match(name) and name not in out:
             out.append(name)
     while len(','.join(out)) > 400:

@@ -4,6 +4,7 @@ import Quickshell.Io
 import Quickshell.Hyprland
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "shortcut.js" as Logic
 import "texts.js" as Texts
@@ -37,15 +38,52 @@ Item {
 
   readonly property string version: Logic.VERSION
   readonly property string description: pluginName + " · " + pluginId
-  readonly property string keysLabel: Logic.label(Logic.parse(keys))
+  readonly property string keysLabel: health === "unknown" ? tr("unsure", {keys: plainLabel})
+    : health === "failed" && !bound ? tr("notActive", {keys: plainLabel}) : plainLabel
+  readonly property string plainLabel: Logic.label(Logic.parse(keys))
   readonly property var defaultCombo: Logic.parse(defaultKeys)
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/romarchy/shortcuts"
   readonly property string stateFile: stateDir + "/" + pluginId + ".json"
   property var binds: []
-  property bool refreshAgain: false
   property int bindAttempts: 0
-  property var boundKeys: []
-  property var pendingKeys: []
+  property int unbindAttempts: 0
+  property int readAttempts: 0
+  property int submapAttempts: 0
+  readonly property double token: Date.now() * 1000 + Math.floor(Math.random() * 1000)
+  readonly property var me: ({plugin: pluginId, token: token})
+  property string job: ""
+  property bool jobCapture: false
+  property string held: "free"
+  property bool readDue: false
+  property bool verified: false
+  property bool known: false
+  property bool pauseFailed: false
+  readonly property bool waiting: page === "choose" && held !== "held"
+  property bool saving: false
+  property bool saveFailed: false
+  property bool saveAgain: false
+  property bool answered: false
+  property string told: ""
+  property var removing: []
+  property var unbindItems: []
+  property var bindItems: []
+  property var failed: []
+  property var leftover: []
+  property var boundItems: []
+  property var pendingItems: []
+  readonly property string health: status === "undecided" ? "undecided"
+    : !verified ? (known ? "pending" : "unknown")
+    : ofMain(leftover) || leftover.some(function(i) { return Logic.format(i.combo) === keys }) ? "failed" : ofMain(removing) ? "pending"
+    : status === "off" ? "off" : conflicts.length ? "taken" : bound ? "active" : ofMain(failed) ? "failed" : "pending"
+  readonly property string problem: {
+    var out = []
+    if (pauseFailed) out.push(tr("notPaused"))
+    if (saveFailed) out.push(tr("notSaved"))
+    if (!known && readAttempts >= 3) out.push(tr("notRead"))
+    if (failed.length) out.push(tr("notBound", {keys: keyList(failed)}))
+    if (leftover.length) out.push(tr("notRemoved", {keys: keyList(leftover)}))
+    return out.join(" ")
+  }
   readonly property var setItems: set && Array.isArray(set.binds) ? set.binds.map(function(b) {
     return {combo: Logic.parse(b.keys), description: b.label + " · " + pluginId, dispatcher: b.lua}
   }).filter(function(b) { return !!b.combo && !!b.dispatcher }) : []
@@ -53,6 +91,8 @@ Item {
   readonly property bool needsAnswer: status === "undecided" || (setItems.length > 0 && setStatus === "undecided")
 
   function tr(key, values) { return Texts.text(lang, key, values) }
+  function keyList(items) { return items.slice(0, 4).map(function(i) { return Logic.label(i.combo) }).join(", ") + (items.length > 4 ? ", …" : "") }
+  function ofMain(items) { return items.some(function(i) { return i.description === description }) }
   function purposeText() { return purpose[lang] || purpose.en || "" }
   function ownersOf(c) { return c ? Logic.others(binds, c, owned).map(function(b) { return b.description || "" }) : [] }
   function setText(key) { return set && set[key] ? (set[key][lang] || set[key].en || "") : "" }
@@ -67,6 +107,8 @@ Item {
 
   function statusJson() {
     return JSON.stringify({version: version, status: status, keys: keys, bound: bound, conflicts: conflicts,
+      health: health, saved: !saving && !saveFailed, failed: failed.map(function(i) { return Logic.format(i.combo) }),
+      leftover: leftover.map(function(i) { return Logic.format(i.combo) }),
       set: setItems.length ? {status: setStatus, bound: setBound, total: setItems.length, conflicts: setConflicts} : null,
       dialog: dialogOpen ? page : ""})
   }
@@ -78,6 +120,8 @@ Item {
   }
 
   function open() {
+    if (!known) retry()
+    pauseFailed = false
     dialogScreen = focusedScreen()
     setPage(status !== "undecided" && setItems.length && setStatus === "undecided" ? "set" : "offer")
     draft = {mods: defaultCombo ? defaultCombo.mods : ["SUPER"], key: ""}
@@ -88,10 +132,10 @@ Item {
 
   function accept(text) {
     var c = Logic.parse(text)
-    if (!c || ownersOf(c).length > 0) return false
+    if (!known || !c || ownersOf(c).length > 0) return false
     status = "on"
     keys = Logic.format(c)
-    bindAttempts = 0
+    retry()
     save()
     next()
     refresh()
@@ -101,9 +145,48 @@ Item {
   function decline() {
     status = "off"
     keys = ""
+    retry()
     save()
     next()
     refresh()
+  }
+
+  function retry() {
+    bindAttempts = 0
+    unbindAttempts = 0
+    readAttempts = 0
+    failed = []
+    leftover = []
+    verified = false
+  }
+
+  function closeDialog() {
+    pauseFailed = false
+    if (dialogOpen) {
+      answered = true
+      told = ""
+    }
+    setPage("offer")
+    dialogOpen = false
+    settle()
+  }
+
+  function dismiss() {
+    dialogOpen = false
+    settle()
+  }
+
+  function settle() {
+    if (dialogOpen && page === "notice" && !problem) dialogOpen = false
+    if (!answered || dialogOpen) return
+    if (problem && problem !== told) {
+      told = problem
+      dialogScreen = focusedScreen()
+      setPage("notice")
+      dialogOpen = true
+    } else if (!saving && job === "" && !readDue && !repairTimer.running) {
+      answered = false
+    }
   }
 
   function next() {
@@ -111,8 +194,7 @@ Item {
       setPage("set")
       return
     }
-    setPage("offer")
-    dialogOpen = false
+    closeDialog()
   }
 
   function openSet() {
@@ -121,32 +203,115 @@ Item {
   }
 
   function setAccept() {
+    if (!known) return
     setStatus = "on"
-    bindAttempts = 0
+    retry()
     save()
-    setPage("offer")
-    dialogOpen = false
+    closeDialog()
     refresh()
   }
 
   function setDecline() {
     setStatus = "off"
+    retry()
     save()
-    setPage("offer")
-    dialogOpen = false
+    closeDialog()
     refresh()
   }
 
+  function saveCommand() {
+    return Logic.saveCommand(stateDir, pluginId + ".json", JSON.stringify({version: 1, status: status, keys: keys, set: setStatus}))
+  }
+
   function save() {
-    saveProc.command = ["sh", "-c", "mkdir -p \"$1\" && printf '%s\\n' \"$2\" > \"$1/$3.json\"", "sh", stateDir,
-      JSON.stringify({version: 1, status: status, keys: keys, set: setStatus}), pluginId]
+    saving = true
+    if (saveProc.running) {
+      saveAgain = true
+      return
+    }
+    saveAgain = false
+    saveFailed = false
+    saveProc.command = saveCommand()
     saveProc.running = true
   }
 
   function refresh() {
     if (!loaded || !pluginId) return
-    if (bindsProc.running) refreshAgain = true
-    else bindsProc.running = true
+    unbindItems = []
+    bindItems = []
+    readDue = true
+    pump()
+  }
+
+  function submapDue() {
+    if (submapTimer.running) return false
+    return capturing ? held !== "held" && submapAttempts < 3 : held !== "free"
+  }
+
+  function pump() {
+    if (job !== "") return
+    if (submapDue()) {
+      submapAttempts++
+      jobCapture = capturing
+      held = "unknown"
+      run("submap", Logic.submapCommand(capturing, me))
+    } else if (unbindItems.length) {
+      unbindAttempts++
+      run("unbind", Logic.guardedUnbind(unbindItems, owned, me))
+      unbindItems = []
+    } else if (bindItems.length) {
+      bindAttempts++
+      pendingItems = bindItems
+      run("bind", Logic.bindCommand(bindItems, me))
+      bindItems = []
+    } else if (readDue) {
+      readDue = false
+      run("read", Logic.readCommand(me))
+    } else {
+      settle()
+    }
+  }
+
+  function run(name, command) {
+    job = name
+    hyprProc.command = command
+    hyprProc.running = true
+  }
+
+  function finished(name, code, text) {
+    job = ""
+    if (name === "submap") {
+      held = Logic.submapResult(text)
+      if (jobCapture === capturing && submapDue()) {
+        submapTimer.interval = Math.min(30000, 250 * Math.pow(2, Math.min(submapAttempts, 7)))
+        submapTimer.restart()
+      } else if (capturing && held !== "held" && !submapDue()) {
+        setPage("offer")
+        pauseFailed = true
+      }
+    } else if (name === "bind") {
+      readDue = true
+    } else if (name === "unbind") {
+      if (unbindAttempts < 2) readDue = true
+      else repairTimer.restart()
+    } else if (readDue) {
+      pump()
+      return
+    } else {
+      var list = code === 0 ? Logic.parseBinds(text) : null
+      known = !!list
+      if (list) {
+        readAttempts = 0
+        binds = list
+        apply()
+      } else {
+        verified = false
+        bound = false
+        setBound = 0
+        if (++readAttempts < 3) repairTimer.restart()
+      }
+    }
+    pump()
   }
 
   function apply() {
@@ -160,26 +325,26 @@ Item {
     setConflicts = p.conflicts.filter(function(c) { return c.description !== description })
     bound = p.bound.indexOf(description) >= 0
     setBound = p.bound.filter(function(d) { return d !== description }).length
-    boundKeys = desired.filter(function(d) { return p.bound.indexOf(d.description) >= 0 }).map(function(d) { return Logic.format(d.combo) })
+    boundItems = desired.filter(function(d) { return p.bound.indexOf(d.description) >= 0 }).concat(p.unbind)
+    pendingItems = []
+    removing = p.unbind
+    unbindItems = unbindAttempts < 3 ? p.unbind : []
+    leftover = unbindAttempts < 3 ? [] : p.unbind
+    bindItems = bindAttempts < 2 ? p.bind : []
+    failed = bindAttempts < 2 ? [] : p.bind
+    if (!p.unbind.length) unbindAttempts = 0
     if (!p.bind.length) bindAttempts = 0
-    for (var text of p.unbind) Quickshell.execDetached(Logic.guardedUnbind(Logic.parse(text), owned))
-    if (p.unbind.length) repairTimer.restart()
-    if (p.bind.length && bindAttempts < 2 && !applyProc.running) {
-      bindAttempts++
-      pendingKeys = p.bind.map(function(d) { return Logic.format(d.combo) })
-      applyProc.command = ["hyprctl", "eval", p.bind.map(function(d) { return Logic.bindLua(d.combo, d.dispatcher, d.description) }).join("\n")]
-      applyProc.running = true
-    }
+    verified = true
   }
 
   function setPage(name) {
     page = name
-    if (name === "choose" && !capturing) {
-      capturing = true
-      Quickshell.execDetached(["hyprctl", "eval", Logic.captureLua()])
-    } else if (name !== "choose" && capturing) {
-      capturing = false
-      Quickshell.execDetached(["hyprctl", "eval", Logic.releaseLua()])
+    if (capturing !== (name === "choose")) {
+      capturing = name === "choose"
+      if (capturing) pauseFailed = false
+      submapAttempts = 0
+      submapTimer.stop()
+      pump()
     }
     if (name === "choose") idleTimer.restart()
     else idleTimer.stop()
@@ -191,6 +356,7 @@ Item {
       setPage("offer")
       return
     }
+    if (waiting) return
     var plain = !(event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
     if (plain && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
       if (draftReady()) accept(Logic.format(draft))
@@ -215,9 +381,10 @@ Item {
     draft = Logic.combo(mods, draft.key)
   }
 
-  function draftReady() { return draftError === "" && Logic.valid(draft) && ownersOf(draft).length === 0 }
+  function draftReady() { return known && !waiting && draftError === "" && Logic.valid(draft) && ownersOf(draft).length === 0 }
 
   function draftMessage() {
+    if (waiting) return ""
     if (draftError) return draftError
     if (!draft.mods.length) return tr("needModifier")
     if (!draft.key) return ""
@@ -227,9 +394,15 @@ Item {
   }
 
   Component.onDestruction: {
-    if (capturing) Quickshell.execDetached(["hyprctl", "eval", Logic.releaseLua()])
-    applyProc.running = false
-    for (var text of boundKeys.concat(pendingKeys.filter(function(k) { return boundKeys.indexOf(k) < 0 }))) Quickshell.execDetached(Logic.guardedUnbind(Logic.parse(text), owned))
+    if (saving) {
+      saveProc.running = false
+      Quickshell.execDetached(saveCommand())
+    }
+    var items = boundItems.concat(pendingItems)
+    if (job !== "" || held !== "free" || items.length) {
+      hyprProc.running = false
+      Quickshell.execDetached(Logic.closeCommand(items, owned, me))
+    }
   }
 
   Timer { id: idleTimer; interval: 120000; onTriggered: root.setPage("offer") }
@@ -237,13 +410,18 @@ Item {
   FileView {
     path: root.pluginId ? root.stateFile : ""
     printErrors: false
+    watchChanges: true
+    onFileChanged: reload()
     onLoaded: {
+      if (root.saving) return
       var value = null
       try { value = JSON.parse(text()) } catch (e) {}
       var clean = Logic.cleanState(value)
+      if (root.loaded && root.status === clean.status && root.keys === clean.keys && root.setStatus === clean.set) return
       root.status = clean.status
       root.keys = clean.keys
       root.setStatus = clean.set
+      if (root.dialogOpen && !root.needsAnswer) root.closeDialog()
       root.loaded = true
       root.refresh()
     }
@@ -253,41 +431,55 @@ Item {
     }
   }
 
-  Process { id: saveProc }
+  onProblemChanged: settle()
 
   Process {
-    id: bindsProc
-    command: ["hyprctl", "binds"]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.binds = Logic.parsePlain(text)
-        root.apply()
+    id: saveProc
+    onExited: function(code) {
+      if (root.saveAgain) {
+        root.save()
+        return
       }
-    }
-    onExited: if (root.refreshAgain) {
-      root.refreshAgain = false
-      root.refresh()
+      root.saveFailed = code !== 0
+      root.saving = false
+      root.settle()
     }
   }
 
   Process {
-    id: applyProc
-    onExited: root.refresh()
+    id: hyprProc
+    stdout: StdioCollector { id: hyprOut }
+    onExited: function(code) { root.finished(root.job, code, hyprOut.text) }
   }
 
+  Timer { id: submapTimer; onTriggered: root.pump() }
   Timer { id: repairTimer; interval: 3000; onTriggered: root.refresh() }
   Timer { interval: 3000; running: root.loaded; onTriggered: root.refresh() }
   Timer { id: reloadTimer; interval: 300; onTriggered: root.refresh() }
   Timer {
     interval: 1500
-    running: root.loaded && root.ask && root.needsAnswer && !root.dialogOpen
+    running: root.known && root.ask && root.needsAnswer && !root.dialogOpen
     onTriggered: if (root.ask && root.needsAnswer) root.open()
   }
 
   Connections {
     target: Hyprland
     function onRawEvent(event) {
-      if (event && String(event.name) === "configreloaded") reloadTimer.restart()
+      if (event && String(event.name) === "configreloaded") {
+        root.retry()
+        if (root.job === "read") root.readDue = true
+        root.bound = false
+        root.setBound = 0
+        if (root.capturing) {
+          root.held = "unknown"
+          root.submapAttempts = 0
+        }
+        reloadTimer.restart()
+      } else if (event && String(event.name) === "submap") {
+        if (root.capturing && root.held === "held" && String(event.data) !== Logic.SUBMAP) root.setPage("offer")
+      } else if (event && String(event.name) === "activelayout") {
+        reloadTimer.restart()
+      }
     }
   }
 
@@ -302,7 +494,7 @@ Item {
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
     exclusionMode: ExclusionMode.Ignore
 
-    Rectangle { anchors.fill: parent; color: Util.alpha(Color.background, 0.7) }
+    Rectangle { anchors.fill: parent; color: Util.alpha(Commons.Color.background, 0.7) }
     MouseArea { anchors.fill: parent; onPressed: catcher.forceActiveFocus() }
 
     BorderSurface {
@@ -310,8 +502,8 @@ Item {
       anchors.centerIn: parent
       width: Math.min(parent.width - Style.space(32), Style.space(460))
       height: content.implicitHeight + card.contentTopInset + card.contentBottomInset
-      color: Color.background
-      borderSpec: Border.flat(Color.accent, Style.normalBorderWidth)
+      color: Commons.Color.background
+      borderSpec: Border.flat(Commons.Color.accent, Style.normalBorderWidth)
       padding: Style.space(18)
       radius: Style.cornerRadius
 
@@ -321,7 +513,10 @@ Item {
         focus: true
         Keys.onPressed: function(event) {
           event.accepted = true
-          if (root.page === "choose") {
+          if (event.isAutoRepeat) return
+          if (root.page === "notice") {
+            if (event.key === Qt.Key_Escape || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) root.dismiss()
+          } else if (root.page === "choose") {
             root.chooseKey(event)
           } else if (root.page === "set") {
             if (event.key === Qt.Key_Escape) root.setDecline()
@@ -329,6 +524,7 @@ Item {
           } else if (event.key === Qt.Key_Escape) {
             root.decline()
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            if (!root.known) return
             if (root.defaultCombo && root.ownersOf(root.defaultCombo).length === 0) root.accept(root.defaultKeys)
             else root.setPage("choose")
           }
@@ -346,19 +542,31 @@ Item {
         spacing: Style.space(12)
 
         readonly property var owners: root.ownersOf(root.defaultCombo)
-        readonly property bool defaultFree: !!root.defaultCombo && owners.length === 0
+        readonly property bool defaultFree: root.known && !!root.defaultCombo && owners.length === 0
 
         Text {
           width: parent.width
           wrapMode: Text.Wrap
           textFormat: Text.PlainText
           text: root.page === "choose" ? root.tr("chooseTitle", {plugin: root.pluginName})
+            : root.page === "notice" ? root.pluginName
             : root.page === "set" ? (root.setText("title") || root.tr("setTitle", {plugin: root.pluginName}))
             : root.tr("title", {plugin: root.pluginName})
-          color: Color.foreground
+          color: Commons.Color.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.title
           font.bold: true
+        }
+
+        Text {
+          visible: root.problem !== "" && root.page !== "choose"
+          width: parent.width
+          wrapMode: Text.Wrap
+          textFormat: Text.PlainText
+          text: root.problem
+          color: Commons.Color.accent
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
         }
 
         Text {
@@ -366,11 +574,11 @@ Item {
           width: parent.width
           wrapMode: Text.Wrap
           textFormat: Text.PlainText
-          text: !root.defaultCombo ? ""
+          text: !root.known ? (root.problem ? "" : root.tr("reading")) : !root.defaultCombo ? ""
             : content.defaultFree ? root.tr("offer", {plugin: root.pluginName, keys: Logic.label(root.defaultCombo), purpose: root.purposeText()})
             : content.owners[0] ? root.tr("taken", {keys: Logic.label(root.defaultCombo), owner: content.owners[0]})
             : root.tr("takenUnnamed", {keys: Logic.label(root.defaultCombo)})
-          color: Color.foreground
+          color: Commons.Color.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.body
         }
@@ -381,7 +589,7 @@ Item {
           wrapMode: Text.Wrap
           textFormat: Text.PlainText
           text: root.tr("how", {plugin: root.pluginName})
-          color: Color.foreground
+          color: Commons.Color.foreground
           opacity: 0.6
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
@@ -393,7 +601,7 @@ Item {
           wrapMode: Text.Wrap
           textFormat: Text.PlainText
           text: root.setText("text")
-          color: Color.foreground
+          color: Commons.Color.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.body
         }
@@ -410,7 +618,7 @@ Item {
               wrapMode: Text.Wrap
               textFormat: Text.PlainText
               text: modelData
-              color: Color.foreground
+              color: Commons.Color.foreground
               font.family: Style.font.family
               font.pixelSize: Style.font.body
             }
@@ -424,7 +632,7 @@ Item {
           wrapMode: Text.Wrap
           textFormat: Text.PlainText
           text: root.tr(taken.length === 1 ? "setTakenOne" : "setTaken", {count: taken.length, list: taken.slice(0, 4).join(", ") + (taken.length > 4 ? ", …" : "")})
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
         }
@@ -435,7 +643,7 @@ Item {
           wrapMode: Text.Wrap
           textFormat: Text.PlainText
           text: root.tr("setHow", {plugin: root.pluginName})
-          color: Color.foreground
+          color: Commons.Color.foreground
           opacity: 0.6
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
@@ -446,8 +654,8 @@ Item {
           width: parent.width
           wrapMode: Text.Wrap
           textFormat: Text.PlainText
-          text: root.tr("chooseHint")
-          color: Color.foreground
+          text: root.tr(root.waiting ? "pausing" : "chooseHint")
+          color: Commons.Color.foreground
           opacity: 0.6
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
@@ -476,14 +684,14 @@ Item {
           width: parent.width
           height: Style.space(44)
           radius: Style.cornerRadius
-          color: Util.alpha(Color.foreground, 0.05)
+          color: Util.alpha(Commons.Color.foreground, 0.05)
           border.width: Style.normalBorderWidth
-          border.color: Util.alpha(Color.accent, 0.8)
+          border.color: Util.alpha(Commons.Color.accent, 0.8)
           Text {
             anchors.centerIn: parent
             textFormat: Text.PlainText
-            text: root.draft.key ? Logic.label(root.draft) : (Logic.label({mods: root.draft.mods, key: ""}) + (root.draft.mods.length ? " + " : "") + root.tr("pressKey"))
-            color: Color.foreground
+            text: root.waiting ? root.tr("wait") : root.draft.key ? Logic.label(root.draft) : (Logic.label({mods: root.draft.mods, key: ""}) + (root.draft.mods.length ? " + " : "") + root.tr("pressKey"))
+            color: Commons.Color.foreground
             opacity: root.draft.key ? 1 : 0.5
             font.family: Style.font.family
             font.pixelSize: Style.font.title
@@ -496,7 +704,7 @@ Item {
           wrapMode: Text.Wrap
           textFormat: Text.PlainText
           text: root.draftMessage()
-          color: root.draftReady() ? Color.accent : Color.foreground
+          color: root.draftReady() ? Commons.Color.accent : Commons.Color.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
         }
@@ -506,6 +714,13 @@ Item {
           spacing: Style.space(8)
 
           Button {
+            visible: root.page === "notice"
+            text: root.tr("close")
+            selected: true
+            bordered: true
+            onClicked: root.dismiss()
+          }
+          Button {
             visible: root.page === "offer" && content.defaultFree
             text: root.tr("use", {keys: Logic.label(root.defaultCombo)})
             selected: true
@@ -513,7 +728,7 @@ Item {
             onClicked: root.accept(root.defaultKeys)
           }
           Button {
-            visible: root.page === "offer"
+            visible: root.page === "offer" && root.known
             text: root.tr("choose")
             bordered: true
             onClicked: {
@@ -528,7 +743,7 @@ Item {
             onClicked: root.decline()
           }
           Button {
-            visible: root.page === "set"
+            visible: root.page === "set" && root.known
             text: root.tr("setUse")
             selected: true
             bordered: true

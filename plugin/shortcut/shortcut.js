@@ -1,5 +1,6 @@
-var VERSION = "1.3.3"
+var VERSION = "1.3.8"
 var SUBMAP = "romarchy-shortcut"
+var LUA = "romarchy_shortcut = romarchy_shortcut or {live = {}, leader = {}, binds = {}} local s = romarchy_shortcut "
 var ESCAPE_HATCH = "SUPER + CTRL + ALT + ESCAPE"
 
 var MODIFIERS = ["SUPER", "CTRL", "ALT", "SHIFT"]
@@ -12,8 +13,8 @@ var SYMBOLS = {SPACE: "Space", RETURN: "Enter", TAB: "Tab", BACKSPACE: "Backspac
   BRACKETLEFT: "[", BRACKETRIGHT: "]", LEFT: "Left", RIGHT: "Right", UP: "Up", DOWN: "Down", HOME: "Home",
   END: "End", INSERT: "Insert", DELETE: "Delete", PRIOR: "Page Up", NEXT: "Page Down"}
 
-var CODES = {10: "1", 11: "2", 12: "3", 13: "4", 14: "5", 15: "6", 16: "7", 17: "8", 18: "9", 19: "0", 20: "MINUS",
-  21: "EQUAL", 79: "KP_7", 80: "KP_8", 81: "KP_9", 83: "KP_4", 84: "KP_5", 85: "KP_6", 87: "KP_1", 88: "KP_2",
+var CODES = {10: "1", 11: "2", 12: "3", 13: "4", 14: "5", 15: "6", 16: "7", 17: "8", 18: "9", 19: "0",
+  79: "KP_7", 80: "KP_8", 81: "KP_9", 83: "KP_4", 84: "KP_5", 85: "KP_6", 87: "KP_1", 88: "KP_2",
   89: "KP_3", 90: "KP_0"}
 
 var QT_MODIFIERS = [[0x10000000, "SUPER"], [0x04000000, "CTRL"], [0x08000000, "ALT"], [0x02000000, "SHIFT"]]
@@ -71,26 +72,98 @@ function hyprCombo(c) {
   return valid(c) ? c.mods.concat([hyprKey(c.key)]).join(" + ") : ""
 }
 
-function plainKey(text) {
-  var last = String(text || "").split("+").pop().trim()
-  var code = /^code:(\d+)$/.exec(last)
-  if (code) return CODES[Number(code[1])] || last
-  return last.toUpperCase()
+function keyTable() {
+  var table = {}
+  for (var i = 65; i <= 90; i++) table[String.fromCharCode(i)] = String.fromCharCode(i)
+  for (var f = 1; f <= 24; f++) table["F" + f] = "F" + f
+  for (var name of NAMED) table[name] = name
+  for (var code in CODES) if (hyprKey(CODES[code]) !== CODES[code]) table[CODES[code]] = Number(code)
+  return table
 }
 
-function parsePlain(text) {
-  var binds = []
-  for (var block of String(text || "").split(/\n\s*\n/)) {
-    var fields = {}
-    for (var line of block.split("\n")) {
-      var m = /^\t(\w+): ?(.*)$/.exec(line)
-      if (m) fields[m[1]] = m[2]
-    }
-    if (fields.modmask === undefined) continue
-    binds.push({modmask: Number(fields.modmask), submap: fields.submap || "", key: plainKey(fields.key),
-      description: fields.description || ""})
+function readCommand(me) {
+  var script = `import ctypes, json, subprocess, sys
+table, claim = json.loads(sys.argv[1]), sys.argv[2]
+
+def hypr(*args):
+    out = subprocess.run(["hyprctl", *args, "-j"], capture_output=True, timeout=10).stdout
+    return json.loads(out.decode("utf-8", "replace"), strict=False)
+
+def option(name):
+    found = hypr("getoption", "input:" + name)
+    value = next((found[k] for k in ("str", "bool", "int") if k in found), "")
+    return "" if value == "[[EMPTY]]" else value
+
+class Rules(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_char_p) for n in ("rules", "model", "layout", "variant", "options")]
+
+codes = {}
+
+def keysym(name):
+    return lib.xkb_keysym_from_name(name.encode(), 1)
+
+def read_layout(x):
+    p, i = ctypes.c_void_p, ctypes.c_uint32
+    for name, result, args in (("xkb_context_new", p, [i]), ("xkb_keymap_new_from_names", p, [p, p, i]),
+                               ("xkb_keymap_new_from_string", p, [p, ctypes.c_char_p, i, i]), ("xkb_state_new", p, [p]),
+                               ("xkb_state_update_mask", i, [p, i, i, i, i, i, i]), ("xkb_state_key_get_one_sym", i, [p, i]),
+                               ("xkb_keysym_from_name", i, [ctypes.c_char_p, i])):
+        f = getattr(x, name)
+        f.restype, f.argtypes = result, args
+    source, group = {n: option("kb_" + n) for n, _ in Rules._fields_}, 0
+    path = option("kb_file")
+    if option("resolve_binds_by_sym") in (True, 1):
+        boards = hypr("devices")["keyboards"]
+        main = next((b for b in boards if b.get("main")), None)
+        if main:
+            source, group, path = main, main.get("active_layout_index") or 0, ""
+    context = x.xkb_context_new(0)
+    if path:
+        with open(path, "rb") as f:
+            keymap = x.xkb_keymap_new_from_string(context, f.read(), 1, 0)
+    else:
+        rules = Rules(*(str(source.get(n) or "").encode() for n, _ in Rules._fields_))
+        keymap = x.xkb_keymap_new_from_names(context, ctypes.byref(rules), 0)
+    keymap = keymap or x.xkb_keymap_new_from_names(context, ctypes.byref(Rules()), 0)
+    state = x.xkb_state_new(keymap)
+    x.xkb_state_update_mask(state, 0, 0, 0, 0, 0, group)
+    for code in range(8, 256):
+        sym = x.xkb_state_key_get_one_sym(state, code)
+        if sym:
+            codes.setdefault(sym, set()).add(code)
+
+if subprocess.run(["hyprctl", "eval", claim], capture_output=True, timeout=10).stdout.strip() != b"ok":
+    sys.exit(1)
+binds = hypr("binds")
+if not isinstance(binds, list):
+    sys.exit(1)
+lib = ctypes.CDLL("libxkbcommon.so.0")
+read_layout(lib)
+
+def places(key):
+    return {key} if isinstance(key, int) else codes.get(keysym(key), set())
+
+known = {name: places(key) for name, key in table.items()}
+out = []
+for b in binds:
+    code = b.get("keycode") or 0
+    own = next((n for n, k in table.items() if k == code), "") if code else str(b.get("key") or "").upper()
+    at = places(code or str(b.get("key") or ""))
+    names = [n for n in table if n == own or known[n] & at]
+    out.append({"modmask": b.get("modmask"), "submap": b.get("submap") or "", "key": own, "names": names,
+                "universal": str(b.get("submap_universal")).lower() == "true", "description": b.get("description") or ""})
+print(json.dumps(out))
+`
+  return ["sh", "-c", "exec python3 -I -c \"$@\"", "sh", script, JSON.stringify(keyTable()), claimLua(me)]
+}
+
+function parseBinds(text) {
+  try {
+    var list = JSON.parse(text)
+    return Array.isArray(list) ? list : null
+  } catch (e) {
+    return null
   }
-  return binds
 }
 
 function mask(c) {
@@ -100,7 +173,8 @@ function mask(c) {
 }
 
 function matches(bind, c) {
-  return Number(bind.modmask) === mask(c) && String(bind.key || "").toUpperCase() === c.key
+  return Number(bind.modmask) === mask(c)
+    && (String(bind.key || "").toUpperCase() === c.key || (bind.names || []).indexOf(c.key) >= 0)
 }
 
 function fromBind(bind) {
@@ -126,7 +200,7 @@ function fromQt(key, modifiers, scanCode) {
 }
 
 function global(b) {
-  return !b.submap || b.submap === "" || b.submap_universal === true || b.submap_universal === "true"
+  return !b.submap || b.universal === true
 }
 
 function others(binds, c, owned) {
@@ -135,7 +209,7 @@ function others(binds, c, owned) {
 }
 
 function mine(binds, c, description) {
-  return binds.filter(function(b) { return global(b) && matches(b, c) && b.description === description })
+  return binds.filter(function(b) { return !b.submap && matches(b, c) && b.description === description })
 }
 
 function plan(binds, desired, owned) {
@@ -155,17 +229,23 @@ function plan(binds, desired, owned) {
   }
   var seen = {}
   for (var b of binds) {
-    if (!global(b) || owned.indexOf(b.description) < 0) continue
+    if (b.submap || owned.indexOf(b.description) < 0) continue
     var at = fromBind(b)
     if (!at) continue
     var text = format(at)
-    if (wanted[b.description + "\n" + text] || seen[text]) continue
-    seen[text] = true
-    if (others(binds, at, owned).length === 0) result.unbind.push(text)
+    var id = b.description + "\n" + text
+    if (wanted[id] || seen[id]) continue
+    seen[id] = true
+    result.unbind.push({combo: at, description: b.description})
+  }
+  for (var own of unique) {
+    var count = mine(binds, own.combo, own.description).length
+    if (count > 1 || (count && others(binds, own.combo, owned).length))
+      result.unbind.push({combo: own.combo, description: own.description})
   }
   for (var item of unique) {
-    if (result.unbind.indexOf(format(item.combo)) >= 0) continue
     var foreign = others(binds, item.combo, owned)
+    if (!foreign.length && result.unbind.some(function(u) { return format(u.combo) === format(item.combo) })) continue
     if (foreign.length)
       result.conflicts.push({keys: format(item.combo), owners: foreign.map(function(f) { return f.description || "" }), description: item.description})
     else if (mine(binds, item.combo, item.description).length) result.bound.push(item.description)
@@ -185,36 +265,134 @@ function execLua(command) {
 
 function bindLua(c, dispatcher, description) {
   if (!valid(c) || !dispatcher) return ""
-  return "hl.bind(" + quote(hyprCombo(c)) + ", " + dispatcher + ", {description = " + quote(description) + "})"
+  var slot = "s.binds[" + quote(description + "\n" + format(c)) + "]"
+  return slot + " = " + slot + " or {} table.insert(" + slot
+    + ", hl.bind(" + quote(hyprCombo(c)) + ", " + dispatcher + ", {description = " + quote(description) + "}))"
 }
 
 function unbindLua(c) {
   return valid(c) ? "hl.unbind(" + quote(hyprCombo(c)) + ")" : ""
 }
 
-function guardedUnbind(c, owned) {
-  if (!valid(c)) return []
-  var script = "import json,re,subprocess,sys\n"
-    + "m,k,owned,lua,codes=sys.argv[1],sys.argv[2],json.loads(sys.argv[3]),sys.argv[4],json.loads(sys.argv[5])\n"
-    + "def key(t):\n"
-    + "    last=t.split('+')[-1].strip()\n"
-    + "    c=re.fullmatch(r'code:(\\d+)',last)\n"
-    + "    return codes.get(c.group(1),last) if c else last.upper()\n"
-    + "hits=[]\n"
-    + "for block in re.split(r'\\n\\s*\\n',subprocess.run(['hyprctl','binds'],capture_output=True,text=True).stdout):\n"
-    + "    f=dict(re.findall(r'^\\t(\\w+): ?(.*)$',block,re.M))\n"
-    + "    if f.get('modmask')==m and not f.get('submap') and key(f.get('key',''))==k: hits.append(f.get('description',''))\n"
-    + "if hits and all(h in owned for h in hits): subprocess.run(['hyprctl','eval',lua])\n"
-  return ["python3", "-c", script, String(mask(c)), c.key, JSON.stringify([].concat(owned)), unbindLua(c), JSON.stringify(CODES)]
+function leads(me) {
+  return "(s.leader[" + quote(me.plugin) + "] or 0) <= " + me.token
 }
 
-function captureLua() {
-  return "hl.define_submap(" + quote(SUBMAP) + ", function() hl.bind(" + quote(ESCAPE_HATCH)
-    + ", hl.dsp.submap(\"reset\")) end) hl.dispatch(hl.dsp.submap(" + quote(SUBMAP) + "))"
+function claimLua(me) {
+  var leader = "s.leader[" + quote(me.plugin) + "]"
+  return LUA + "if " + leads(me) + " then if s.holder and s.holder == " + leader + " and s.holder ~= " + me.token
+    + " and hl.get_current_submap() == " + quote(SUBMAP) + " then hl.dispatch(hl.dsp.submap(\"reset\")) end " + leader + " = " + me.token + " end"
 }
 
-function releaseLua() {
-  return "if hl.get_current_submap() == " + quote(SUBMAP) + " then hl.dispatch(hl.dsp.submap(\"reset\")) end"
+function leaderLua(me, body) {
+  return LUA + "if not (" + leads(me) + ") then error(\"superseded\") end " + body
+}
+
+function removeLua(c, description) {
+  var slot = "s.binds[" + quote(description + "\n" + format(c)) + "]"
+  return "do local kept = {} for _, b in ipairs(" + slot + " or {}) do if not pcall(function() b:remove() end) then table.insert(kept, b) end end "
+    + slot + " = #kept > 0 and kept or nil end"
+}
+
+function guardedUnbind(items, owned, me) {
+  var list = items.filter(function(i) { return valid(i.combo) }).map(function(i) {
+    var code = /^code:(\d+)$/.exec(hyprKey(i.combo.key))
+    return {mask: mask(i.combo), key: code ? "" : i.combo.key, code: code ? Number(code[1]) : 0, description: i.description,
+      remove: removeLua(i.combo, i.description), unbind: leaderLua(me, unbindLua(i.combo))}
+  })
+  if (!list.length) return []
+  var script = `import json, subprocess, sys
+items, owned, remove = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]
+
+def binds():
+    out = subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, timeout=10).stdout
+    return json.loads(out.decode("utf-8", "replace"), strict=False)
+
+def on_key(i, b):
+    if b["modmask"] != i["mask"] or (b.get("keycode") or 0) != i["code"]:
+        return False
+    return bool(i["code"]) or str(b.get("key") or "").upper() == i["key"]
+
+def left(found):
+    return [i for i in items if any(on_key(i, b) and not b.get("submap") and b.get("description") == i["description"] for b in found)]
+
+def run(lua):
+    if b"superseded" in subprocess.run(["hyprctl", "eval", lua], capture_output=True, timeout=10).stdout:
+        sys.exit(0)
+
+mine = left(binds())
+if mine:
+    run(remove)
+for i in mine:
+    found = binds()
+    if i in left(found) and all(b.get("description") in owned and not b.get("submap") for b in found if on_key(i, b)):
+        run(i["unbind"])
+sys.exit(1 if mine and left(binds()) else 0)
+`
+  return ["python3", "-I", "-c", script, JSON.stringify(list), JSON.stringify([].concat(owned)),
+    leaderLua(me, list.map(function(i) { return i.remove }).join("\n"))]
+}
+
+function onceLua(me, body) {
+  return LUA + "if s.live[" + me.token + "] then s.live[" + me.token + "] = nil " + body + " end"
+}
+
+function captureLua(me) {
+  return onceLua(me, "if " + leads(me) + " then s.holder = " + me.token + " hl.define_submap(" + quote(SUBMAP)
+    + ", function() hl.bind(" + quote(ESCAPE_HATCH) + ", hl.dsp.submap(\"reset\")) end) hl.dispatch(hl.dsp.submap("
+    + quote(SUBMAP) + ")) end")
+}
+
+function heldLua(me) {
+  return "(s.holder == nil or s.holder == " + me.token + ") and hl.get_current_submap() == " + quote(SUBMAP)
+}
+
+function releaseLua(me) {
+  return LUA + "s.live[" + me.token + "] = nil if " + heldLua(me) + " then hl.dispatch(hl.dsp.submap(\"reset\")) end"
+}
+
+function checkLua(me) {
+  return LUA + "if " + heldLua(me) + " then error(\"capture held\") end"
+}
+
+function applyLua(items, me) {
+  return onceLua(me, "if " + leads(me) + " then s.leader[" + quote(me.plugin) + "] = " + me.token + "\n"
+    + items.map(function(i) { return bindLua(i.combo, i.dispatcher, i.description) }).join("\n") + "\nend")
+}
+
+function liveCommand(me, lua, then) {
+  return ["sh", "-c", "[ \"$(timeout 10 hyprctl eval \"$1\")\" = ok ] && timeout 10 hyprctl eval \"$2\" > /dev/null; "
+    + "[ -z \"$3\" ] || timeout 10 hyprctl eval \"$3\"", "sh", LUA + "s.live[" + me.token + "] = true", lua, then || ""]
+}
+
+function bindCommand(items, me) {
+  return liveCommand(me, applyLua(items, me))
+}
+
+function submapCommand(capture, me) {
+  if (capture) return liveCommand(me, captureLua(me), checkLua(me))
+  return ["sh", "-c", "timeout 10 hyprctl eval \"$1\" > /dev/null; timeout 10 hyprctl eval \"$2\"", "sh", releaseLua(me), checkLua(me)]
+}
+
+function submapResult(text) {
+  var out = String(text || "").trim()
+  return out === "ok" ? "free" : out.indexOf("capture held") >= 0 ? "held" : "unknown"
+}
+
+function closeCommand(items, owned, me) {
+  var script = "open=1; keys=1; [ $# -gt 2 ] || keys=; close=$1; check=$2; shift 2; n=0\n"
+    + "while [ $n -lt 120 ]; do\n"
+    + "  [ -z \"$open\" ] || { [ \"$(timeout 10 hyprctl eval \"$close\")\" = ok ] && [ \"$(timeout 10 hyprctl eval \"$check\")\" = ok ] && open=; }\n"
+    + "  [ -z \"$keys\" ] || { \"$@\" 2> /dev/null && keys=; }\n"
+    + "  [ -n \"$open$keys\" ] || exit 0\n"
+    + "  n=$((n + 1)); sleep 2\n"
+    + "done\nexit 1"
+  return ["sh", "-c", script, "sh", releaseLua(me), checkLua(me)].concat(guardedUnbind(items, owned, me))
+}
+
+function saveCommand(dir, name, text) {
+  return ["sh", "-c", "mkdir -p \"$1\" && printf '%s\\n' \"$3\" > \"$1/$2.$$\" && mv -fT \"$1/$2.$$\" \"$1/$2\" || { rm -f \"$1/$2.$$\"; exit 1; }",
+    "sh", dir, name, text]
 }
 
 function cleanState(value) {
@@ -227,5 +405,5 @@ function cleanState(value) {
 
 if (typeof module !== "undefined")
   module.exports = {VERSION, MODIFIERS, validKey, combo, valid, parse, format, label, mask, matches, fromBind, fromQt,
-    hyprCombo, parsePlain, global, others, mine, plan, quote, execLua, bindLua, unbindLua, guardedUnbind, captureLua, releaseLua, cleanState,
+    hyprCombo, hyprKey, readCommand, parseBinds, global, others, mine, plan, quote, execLua, bindLua, unbindLua, guardedUnbind, captureLua, bindCommand, submapCommand, submapResult, closeCommand, saveCommand, cleanState,
     SUBMAP, ESCAPE_HATCH}

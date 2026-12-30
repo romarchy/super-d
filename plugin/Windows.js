@@ -546,6 +546,10 @@ function cleanSize(value) {
   return isFinite(width) && isFinite(height) && width > 0 && height > 0 ? {width: Math.round(width), height: Math.round(height)} : null
 }
 
+function activeMonitorCount(monitors) {
+  return monitors.filter(function(m) { return !m.disabled && m.name && !/^SD-[0-9]{1,2}$/.test(m.name) }).length
+}
+
 function deviceView(state, resolve, query, selected, mediaOnly) {
   var monitors = ((state && state.monitors) || []).filter(Boolean)
   var output = monitors.find(function(m) { return m.name === selected })
@@ -566,7 +570,7 @@ function deviceView(state, resolve, query, selected, mediaOnly) {
     total: records.length,
     matches: filter(records, query, null, mediaOnly).length,
     counts: monitorMatches(records, monitors, query, mediaOnly),
-    active: monitors.filter(function(m) { return !m.disabled }).length
+    active: activeMonitorCount(monitors)
   }
 }
 
@@ -728,6 +732,6 @@ if (typeof module !== "undefined")
     workspaceInfo, selector, normalize, filter, bestMatch, mediaAddresses, attachTabs, attachMedia, visibleTabs, group,
     flat, locate, find, firstAddress, slotOf, slotSelector, layout, ordered, locateCell, slotAddress, chunk,
     initialAddress, navigate, neighbor, clampOffset, resizeCard, cleanSize,
-    deviceView, formatBytes, formatDuration, formatMs, formatRate, streamLine,
+    deviceView, activeMonitorCount, formatBytes, formatDuration, formatMs, formatRate, streamLine,
     monitorBlock, onMonitor, monitorDestination, monitorLabel, monitorMatches, matchesElsewhere, windowMenu,
     appMatches, launchTarget, activeTarget, targetLabel, keypadBinds}

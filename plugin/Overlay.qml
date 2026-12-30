@@ -6,6 +6,7 @@ import Quickshell.Wayland
 import Quickshell.Hyprland
 import QtQuick.Effects
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Windows.js" as Windows
 import "Strings.js" as Strings
@@ -64,6 +65,7 @@ Item {
   property var naming: null
   property int actSeq: 0
   property bool settingsReady: false
+  property bool saveFailed: false
   property bool optionsOpen: false
   property var menu: null
   property int menuIndex: 0
@@ -95,7 +97,7 @@ Item {
   property string selectedMonitor: ""
   property string monitorError: ""
   readonly property var selectedOutput: monitors.find(function(m) { return m.name === selectedMonitor }) || null
-  readonly property int activeMonitorCount: monitors.filter(function(m) { return !m.disabled }).length
+  readonly property int activeMonitorCount: Windows.activeMonitorCount(monitors)
   readonly property var monitorRecords: Windows.onMonitor(records, selectedOutput)
   readonly property var matchCounts: Windows.monitorMatches(records, monitors, filterText, mediaOnly)
   readonly property var elsewhere: Windows.matchesElsewhere(matchCounts, selectedMonitor)
@@ -111,11 +113,11 @@ Item {
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/super-d"
 
   // Popup surface tokens, the same the Omarchy panels use.
-  readonly property color background: Color.popups.background
-  readonly property color foreground: Color.popups.text
-  readonly property color accent: Color.accent
-  readonly property color scrim: Color.menu.scrim
-  readonly property var borderSpec: Border.surfaceSpec("popups", "border", Color.popups.border, Math.max(1, root.sp(2)))
+  readonly property color background: Commons.Color.popups.background
+  readonly property color foreground: Commons.Color.popups.text
+  readonly property color accent: Commons.Color.accent
+  readonly property color scrim: Commons.Color.menu.scrim
+  readonly property var borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, root.sp(2)))
   readonly property color cursorFill: Style.selectedFillFor(foreground, accent)
   readonly property color hoverFill: Style.hoverFillFor(foreground, accent)
   readonly property color tileFill: Util.alpha(foreground, 0.035)
@@ -166,6 +168,7 @@ Item {
     cursor = ""
     lastPointer = null
     records = []
+    lastSnapshot = null
     groups = []
     // Desktop entries can change between summons; a fresh lookup is cheap.
     appCache = ({})
@@ -182,6 +185,7 @@ Item {
     cancelDrag()
     opened = false
     refreshQueued = false
+    snapshotProc.discard = true
     refreshTimer.stop()
     lateRefreshTimer.stop()
     mediaSoon.stop()
@@ -345,7 +349,7 @@ Item {
   }
 
   function remoteToggleMonitor(device, view) {
-    if (view && view.output)
+    if (view && view.output && (view.output.disabled || view.active > 1))
       remoteAct(device, {op: "monitor", monitor: view.selected, action: view.output.disabled ? "enable" : "disable"})
   }
 
@@ -414,7 +418,7 @@ Item {
     var st = p.state || {}
     return [
       [tr("latency"), Windows.formatMs(p.rtt) + "  (" + tr("average") + " " + Windows.formatMs(p.rttAvg) + ")"],
-      [tr("windows"), String((st.clients || []).length) + " · " + (st.monitors || []).filter(function(m) { return !m.disabled }).length
+      [tr("windows"), String((st.clients || []).length) + " · " + Windows.activeMonitorCount(st.monitors || [])
         + " " + tr("monitors")],
       [tr("connectedFor"), p.status === "connected" && p.since ? Windows.formatDuration(clock - p.since) : "–"],
       [tr("lastUpdate"), ago(p.lastUpdate)],
@@ -439,7 +443,7 @@ Item {
     if (!opened) return
     if (dragAddress) dragPending = true
     else if (snapshotProc.running) refreshQueued = true
-    else snapshotProc.running = true
+    else { snapshotProc.discard = false; snapshotProc.running = true }
     if (!mediaProc.running) mediaProc.running = true
   }
 
@@ -471,7 +475,7 @@ Item {
     var first = !loaded
     loaded = true
     rebuild()
-    if (first) cursor = Windows.initialAddress(monitorRecords)
+    if (first) cursor = filterText.trim() || mediaOnly ? Windows.bestMatch(Windows.flat(groups)) : Windows.initialAddress(monitorRecords)
   }
 
   function buildRecords(data) {
@@ -853,9 +857,10 @@ Item {
 
   Process {
     id: snapshotProc
+    property bool discard: false
     command: ["bash", "-c", "printf '{\"clients\":'; hyprctl -j clients; printf ',\"monitors\":'; hyprctl -j monitors all; "
       + "tabs=$(python3 \"$1\" 2>/dev/null) || tabs='[]'; printf ',\"tabs\":%s}' \"${tabs:-[]}\"", "bash", root.tabsPath]
-    stdout: StdioCollector { onStreamFinished: root.receive(text) }
+    stdout: StdioCollector { onStreamFinished: if (!snapshotProc.discard) root.receive(text) }
     onExited: if (root.refreshQueued) { root.refreshQueued = false; Qt.callLater(root.refresh) }
   }
 
@@ -939,6 +944,7 @@ Item {
     onLoaded: {
       try {
         var view = JSON.parse(text())
+        if (!view || typeof view !== "object" || Array.isArray(view)) return
         var z = Number(view.zoom)
         if (isFinite(z)) root.zoom = Math.max(-4, Math.min(8, Math.round(z)))
         root.cardSize = Windows.cleanSize(view.cardSize)
@@ -949,17 +955,26 @@ Item {
         root.workspaceNames = Windows.cleanNames(view.workspaceNames)
         if (Array.isArray(view.collapsedDevices))
           root.collapsedDevices = view.collapsedDevices.filter(function(h) { return typeof h === "string" && h !== "" })
-      } catch (e) {}
+      } catch (e) { return }
       root.settingsReady = true
     }
-    onLoadFailed: root.settingsReady = true
+    onLoadFailed: function(error) { root.settingsReady = error === FileViewError.FileNotFound }
   }
-  Timer { interval: 2000; running: !root.settingsReady; onTriggered: root.settingsReady = true }
   onLinkWantedChanged: linkWanted ? startLink() : (linkProc.running = false)
-  Timer { id: saveTimer; interval: 400; onTriggered: saveProc.running = true }
+  Timer {
+    id: saveTimer
+    interval: 400
+    onTriggered: {
+      if (!root.settingsReady) return
+      if (saveProc.running) restart()
+      else saveProc.running = true
+    }
+  }
   Process {
     id: saveProc
-    command: ["sh", "-c", "mkdir -p \"$1\" && chmod 700 \"$1\" && printf '%s\\n' \"$2\" > \"$1/view.json\"", "sh", root.stateDir,
+    onExited: function(code, status) { root.saveFailed = code !== 0 || status !== 0 }
+    command: ["sh", "-c", "mkdir -p \"$1\" && chmod 700 \"$1\" && printf '%s\\n' \"$2\" > \"$1/view.json.$$\""
+      + " && mv -fT \"$1/view.json.$$\" \"$1/view.json\" || { rm -f \"$1/view.json.$$\"; exit 1; }", "sh", root.stateDir,
       JSON.stringify({zoom: root.zoom, lang: root.lang, showDevices: root.showDevices, shareWindows: root.shareWindows,
         allowControl: root.allowControl, cardSize: root.cardSize, collapsedDevices: root.collapsedDevices, workspaceNames: root.workspaceNames})]
   }
@@ -1182,7 +1197,10 @@ Item {
           var shift = event.modifiers & Qt.ShiftModifier
           var keypad = event.modifiers & Qt.KeypadModifier
           var alt = event.modifiers & Qt.AltModifier
-          if (root.dragAddress) {
+          if (root.optionsOpen) {
+            if (event.key === Qt.Key_Escape || (ctrl && event.key === Qt.Key_Comma && !event.isAutoRepeat))
+              root.optionsOpen = false
+          } else if (root.dragAddress) {
             if (event.key === Qt.Key_Escape) root.cancelDrag()
           } else if (root.menu) {
             if (event.key === Qt.Key_Escape || event.key === Qt.Key_Menu) root.menu = null
@@ -1215,10 +1233,9 @@ Item {
           else if (event.key === Qt.Key_Menu || (shift && event.key === Qt.Key_F10)) root.openCursorMenu()
           else if (alt && event.key >= Qt.Key_0 && event.key <= Qt.Key_9) root.moveToSlot(String(event.key - Qt.Key_0))
           else if (alt && event.key === Qt.Key_S) root.moveToSlot("S")
-          else if (ctrl && event.key === Qt.Key_Comma) root.optionsOpen = !root.optionsOpen
+          else if (ctrl && event.key === Qt.Key_Comma && !event.isAutoRepeat) root.optionsOpen = true
           else if (event.key === Qt.Key_Escape) {
-            if (root.optionsOpen) root.optionsOpen = false
-            else if (root.filterText) root.setFilter("")
+            if (root.filterText) root.setFilter("")
             else if (root.mediaOnly) root.setMediaOnly(false)
             else root.dismiss()
           } else if (ctrl && (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal)) root.changeZoom(1)
@@ -1748,6 +1765,15 @@ Item {
             width: optionsFlick.width
             spacing: root.sp(10)
 
+            Text {
+              width: parent.width
+              wrapMode: Text.Wrap
+              visible: !root.settingsReady || root.saveFailed
+              text: root.tr(root.settingsReady ? "saveFailed" : "settingsUnavailable")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: root.px(Style.font.body)
+            }
             PanelSectionHeader {
               text: root.tr("devices")
               foreground: root.foreground
@@ -1843,7 +1869,8 @@ Item {
                 Text {
                   anchors.verticalCenter: parent.verticalCenter
                   textFormat: Text.PlainText
-                  text: shortcut.setStatus === "on" ? shortcut.tr("on") : shortcut.tr("off")
+                  text: !shortcut.verified ? root.tr("unknown") : shortcut.setStatus === "on"
+                    ? shortcut.setBound + " / " + shortcut.setItems.length : shortcut.tr("off")
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: root.px(Style.font.body)
@@ -2226,7 +2253,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
                 text: root.menuLabel(menuRow.modelData)
-                color: menuRow.danger ? Color.urgent : (root.menuIndex === menuRow.index ? root.accent : root.foreground)
+                color: menuRow.danger ? Commons.Color.urgent : (root.menuIndex === menuRow.index ? root.accent : root.foreground)
                 elide: Text.ElideRight
                 font.family: root.fontFamily
                 font.pixelSize: root.px(Style.font.body)
@@ -2466,7 +2493,7 @@ Item {
         text: error ? error : !deviceView.remote ? "" : ((root.filterText ? deviceView.view.matches : deviceView.view.total) + " " + root.tr("windows") + " · "
           + deviceView.view.active + " " + root.tr("monitors") + " · "
           + (deviceView.peer && deviceView.peer.stale ? root.tr("stale") : Windows.formatMs(deviceView.peer ? deviceView.peer.rtt : null))).toUpperCase()
-        color: error ? Color.urgent : root.foreground
+        color: error ? Commons.Color.urgent : root.foreground
         opacity: error ? 1 : 0.55
         font.family: root.fontFamily
         font.pixelSize: root.px(Style.font.caption)

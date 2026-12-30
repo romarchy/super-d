@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "romarchy.super-d",
   "name": "Super-D",
-  "version": "0.13.8",
+  "version": "0.13.9",
   "author": "romarchy",
   "license": "MIT",
   "description": "Every open window on one screen, laid out like your numeric keypad. Press SUPER + D, find a window, press Enter.",
