@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "romarchy.super-d",
+  "name": "Super-D",
+  "version": "0.13.8",
+  "author": "romarchy",
+  "license": "MIT",
+  "description": "Every open window on one screen, laid out like your numeric keypad. Press SUPER + D, find a window, press Enter.",
+  "kinds": [
+    "overlay",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "plugin/Overlay.qml",
+    "barWidget": "plugin/BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Super-D",
+    "description": "Click opens Super-D.",
+    "category": "Compositor",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  }
+}
